@@ -22,7 +22,7 @@ from __future__ import annotations
 import math
 import re
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pandas as pd
@@ -109,9 +109,13 @@ class Company:
     news: list = field(default_factory=list)
     notes: list = field(default_factory=list)
     asof: pd.Timestamp = field(default_factory=pd.Timestamp.now)
+    force_financial: bool = False   # case cochée par l'utilisateur quand le secteur n'a pas pu être détecté
+    degraded: bool = False          # Yahoo n'a pas renvoyé la fiche détaillée de la société
 
     @property
     def is_financial(self) -> bool:
+        if self.force_financial:
+            return True
         ind = (self.industry or "").lower()
         return any(k in ind for k in FINANCIAL_KEYWORDS)
 
@@ -236,6 +240,7 @@ def build_frame(inc, bal, cf, by_year: bool) -> pd.DataFrame:
         "cash": (bal, ("CashCashEquivalentsAndShortTermInvestments", "CashAndCashEquivalents")),
         "equity": (bal, ("StockholdersEquity", "CommonStockEquity")),
         "common_equity": (bal, ("CommonStockEquity", "StockholdersEquity")),
+        "shares_bs": (bal, ("OrdinarySharesNumber", "ShareIssued")),
         "ocf": (cf, ("OperatingCashFlow",)),
         "capex": (cf, ("CapitalExpenditure",)),
         "fcf": (cf, ("FreeCashFlow",)),
@@ -285,6 +290,56 @@ def _parse_news(raw) -> list:
     return out[:6]
 
 
+def _get_info(t) -> dict:
+    """Fiche société Yahoo, avec une 2e tentative : sur un serveur en ligne, Yahoo la refuse souvent."""
+    import time
+
+    for attempt in range(2):
+        try:
+            info = t.get_info() or {}
+            if len(info) >= 5:
+                return info
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(1.5)
+    return {}
+
+
+def _fast(t, key: str):
+    """Donnée de secours via fast_info (autre point d'accès Yahoo, plus fiable) ; None si indisponible."""
+    try:
+        v = t.fast_info[key]
+        return v if v is not None else None
+    except Exception:
+        return None
+
+
+def _history_currency(t):
+    try:
+        return (t.get_history_metadata() or {}).get("currency")
+    except Exception:
+        return None
+
+
+def _search_profile(symbol: str) -> dict:
+    """Nom / secteur / industrie via la recherche Yahoo (secours quand la fiche société est refusée)."""
+    try:
+        import yfinance as yf
+
+        for q in yf.Search(symbol, max_results=8, news_count=0, lists_count=0).quotes:
+            if str(q.get("symbol", "")).upper() == symbol.upper():
+                return q
+    except Exception:
+        pass
+    return {}
+
+
+def _industry_key(industry: str) -> str:
+    """« Oil & Gas Integrated » -> « oil-gas-integrated » (clé d'industrie Yahoo)."""
+    return re.sub(r"[^a-z0-9]+", "-", (industry or "").lower().replace("&", " ")).strip("-")
+
+
 def fetch_company(query: str, years: int = 5) -> Company:
     import yfinance as yf
 
@@ -292,11 +347,11 @@ def fetch_company(query: str, years: int = 5) -> Company:
     symbol = resolve_symbol(query, notes)
     t = yf.Ticker(symbol)
 
-    try:
-        info = t.get_info() or {}
-    except Exception:
-        info = {}
-        notes.append("Fiche société Yahoo indisponible : certaines données peuvent manquer.")
+    info = _get_info(t)
+    degraded = len(info) < 5
+    if degraded:
+        notes.append("Yahoo n'a pas renvoyé la fiche détaillée de cette société (fréquent depuis un serveur en ligne). "
+                     "Nom, secteur, capitalisation ou concurrents peuvent manquer : clique de nouveau sur Analyser dans une minute pour réessayer.")
 
     # Prix (5 ans de cours pour le graphique et le P/E historique)
     prices = pd.Series(dtype=float)
@@ -313,15 +368,24 @@ def fetch_company(query: str, years: int = 5) -> Company:
             "(.PA Paris, .DE Xetra, .AS Amsterdam, .MI Milan, .L Londres…). Tu peux aussi saisir l'ISIN."
         )
 
-    currency = info.get("currency") or "EUR"
-    price = info.get("currentPrice") or info.get("regularMarketPrice") or (float(prices.iloc[-1]) if not prices.empty else None)
+    currency = info.get("currency") or _fast(t, "currency") or _history_currency(t)
+    if not currency:
+        currency = "EUR"
+        notes.append("Devise de cotation inconnue : supposée en euros.")
+    price = (info.get("currentPrice") or info.get("regularMarketPrice") or (float(prices.iloc[-1]) if not prices.empty else None)
+             or _fast(t, "lastPrice"))
     div_scale = 1.0
     if currency in SUBUNIT:
         currency, div_scale = SUBUNIT[currency]
         if price is not None:
             price = price / div_scale
         prices = prices / div_scale
-    fin_currency = info.get("financialCurrency") or currency
+    fin_currency = info.get("financialCurrency")
+    if not fin_currency:
+        fin_currency = currency
+        if degraded:
+            notes.append("Devise des comptes inconnue : supposée identique à celle du cours. À vérifier "
+                         "(par exemple TotalEnergies publie ses comptes en dollars) : une erreur fausserait la valorisation.")
 
     fx = 1.0
     if fin_currency != currency:
@@ -364,17 +428,29 @@ def fetch_company(query: str, years: int = 5) -> Company:
     except Exception:
         news = []
 
-    shares = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
-    mcap = info.get("marketCap")
+    shares = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding") or _fast(t, "shares")
+    mcap = info.get("marketCap") or _fast(t, "marketCap")
     if not shares and mcap and price:
         shares = mcap / price
+    if not shares and not annual.empty and "shares_bs" in annual.columns and annual["shares_bs"].notna().any():
+        shares = float(annual["shares_bs"].dropna().iloc[-1])   # dernier recours : nombre d'actions du bilan
+    if not mcap and shares and price:
+        mcap = shares * price
+
+    profile = {} if (info.get("sector") and info.get("industry")) else _search_profile(symbol)
+    sector = info.get("sector") or profile.get("sector") or profile.get("sectorDisp") or ""
+    industry = info.get("industry") or profile.get("industry") or profile.get("industryDisp") or ""
+    name = info.get("longName") or info.get("shortName") or profile.get("longname") or profile.get("shortname") or symbol
+    if degraded and not industry:
+        notes.append("Secteur inconnu : la détection banque / assurance ne peut pas fonctionner. "
+                     "Si c'est une banque, coche « Traiter comme banque / assurance » dans la barre latérale.")
 
     return Company(
         symbol=symbol,
-        name=info.get("longName") or info.get("shortName") or symbol,
-        sector=info.get("sector") or "",
-        industry=info.get("industry") or "",
-        industry_key=info.get("industryKey") or "",
+        name=name,
+        sector=sector,
+        industry=industry,
+        industry_key=info.get("industryKey") or _industry_key(industry),
         quote_type=info.get("quoteType") or "EQUITY",
         currency=currency,
         fin_currency=fin_currency,
@@ -391,6 +467,7 @@ def fetch_company(query: str, years: int = 5) -> Company:
         news=news,
         notes=notes,
         asof=pd.Timestamp.now(),
+        degraded=degraded,
     )
 
 
@@ -1135,6 +1212,8 @@ def main():
         auto_rate = st.checkbox("Coût du capital automatique", value=True,
                                 help="Taux sans risque 3 % + bêta × 5,5 %, borné entre 9 et 11 %. La vidéo utilise 9,62 %.")
         rate = None if auto_rate else st.slider("Coût du capital", 5.0, 15.0, 9.6, 0.1, format="%.1f %%") / 100
+        force_fin = st.checkbox("Traiter comme banque / assurance", value=False,
+                                help="À cocher si le secteur n'a pas pu être détecté (message d'avertissement) et que la société est une banque ou un assureur.")
         peers_txt = st.text_input("Concurrents (optionnel)", placeholder="SHEL.L, XOM, BP.L",
                                   help="Tickers séparés par des virgules. Vide = détection automatique.")
 
@@ -1150,6 +1229,10 @@ def main():
         st.info("Saisis un ticker (ex. **TTE.PA** pour TotalEnergies, **MC.PA**, **AAPL**) ou un ISIN (ex. **FR0000120271**).")
         return
 
+    if go_ and st.session_state.get("degraded"):
+        load_company.clear()        # nouvelle tentative : ne pas réutiliser une réponse incomplète
+    if go_ and st.session_state.get("no_peers"):
+        load_peers.clear()
     p = Params(years=years, margin_of_safety=mos, discount_rate=rate, growth_ref=growth,
                fcf_base={"Moyenne 3 ans": "avg3", "Dernière année": "last", "Moyenne 5 ans": "avg5"}[base_label],
                peers_manual=[s for s in re.split(r"[,\s;]+", peers_txt) if s])
@@ -1157,6 +1240,8 @@ def main():
         with st.spinner("Récupération des données…"):
             c = load_company(query, years)
             peers, origin = load_peers(c.symbol, c.name, c.industry_key, tuple(p.peers_manual))
+            st.session_state["degraded"] = c.degraded
+            st.session_state["no_peers"] = not peers
     except Exception as e:  # noqa: BLE001
         msg = str(e)
         if any(k in msg.lower() for k in ("too many requests", "rate limit", "ratelimit", "429")):
@@ -1165,6 +1250,8 @@ def main():
         st.error(msg)
         return
 
+    if force_fin:
+        c = replace(c, force_financial=True)
     criteria, val, op = analyze(c, p, peers, origin)
     st.subheader(f"{c.name} · {c.symbol}")
     st.caption(f"{c.sector or 'secteur n/d'} — {c.industry or 'industrie n/d'} · cours {fmoney(c.price, c.currency)} · "
