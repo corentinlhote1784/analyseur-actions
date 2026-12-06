@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import re
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 
@@ -142,6 +143,9 @@ class Opinion:
     valuation: float | None
     buy_price: float | None
     warnings: list = field(default_factory=list)
+    buy_price_eur: float | None = None   # prix d'achat visé converti en euros (si cotée dans une autre devise)
+    eur_rate: float | None = None        # devise de cotation pour 1 €
+    rate_source: str = ""
 
 
 # --------------------------------------------------------------------------------------
@@ -185,6 +189,88 @@ def fpct(x, nd: int = 1) -> str:
 
 def _down(status: str) -> str:
     return {"good": "ok", "ok": "bad"}.get(status, status)
+
+
+# --------------------------------------------------------------------------------------
+# Taux de change officiels (Banque centrale européenne)
+# --------------------------------------------------------------------------------------
+ECB_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
+
+
+def fdate(iso: str) -> str:
+    """2026-12-04 -> 04/12/2026."""
+    parts = (iso or "").split("-")
+    return "/".join(reversed(parts)) if len(parts) == 3 else (iso or "date inconnue")
+
+
+def parse_ecb_xml(content: bytes) -> dict:
+    """Lit le flux « eurofxref-daily » : 1 € = x devise, par date de publication."""
+    root = ET.fromstring(content)
+    rates, date = {"EUR": 1.0}, ""
+    for el in root.iter():
+        if "time" in el.attrib and not date:
+            date = el.attrib["time"]
+        if "currency" in el.attrib and "rate" in el.attrib:
+            v = float(el.attrib["rate"])
+            if v > 0:
+                rates[el.attrib["currency"].upper()] = v
+    if len(rates) < 5:
+        raise ValueError("Flux BCE inattendu.")
+    return {"date": date, "rates": rates, "source": "BCE"}
+
+
+def fetch_ecb_rates(timeout: float = 8.0) -> dict | None:
+    """Taux de référence officiels de la BCE, publiés chaque jour ouvré vers 16 h (heure de Paris).
+    Appelé à chaque lancement d'analyse : le week-end ou avant 16 h, c'est le dernier taux publié. None si injoignable."""
+    import requests
+
+    for _ in range(2):
+        try:
+            r = requests.get(ECB_URL, timeout=timeout, headers={"User-Agent": "analyseur-actions"})
+            r.raise_for_status()
+            return parse_ecb_xml(r.content[:500_000])
+        except Exception:
+            continue
+    return None
+
+
+def per_eur(cur: str, table: dict | None) -> tuple[float | None, str]:
+    """Combien de `cur` pour 1 € ; (taux, source). BCE d'abord, Yahoo (non officiel) en secours."""
+    if cur == "EUR":
+        return 1.0, "—"
+    if table and cur in table["rates"]:
+        return table["rates"][cur], f"BCE du {fdate(table['date'])}"
+    try:
+        import yfinance as yf
+
+        h = yf.Ticker(f"EUR{cur}=X").history(period="5d")
+        if h is not None and not h.empty:
+            return float(h["Close"].dropna().iloc[-1]), "Yahoo (non officiel)"
+    except Exception:
+        pass
+    return None, ""
+
+
+def apply_official_rates(c: "Company", table: dict | None) -> tuple["Company", dict | None]:
+    """Remplace le taux comptes -> cours par le taux officiel et prépare la conversion en euros du cours.
+    Retourne (société, {"rate": devise de cotation pour 1 €, "source": ...} ou None si cotée en euros / taux introuvable)."""
+    notes = list(c.notes)
+    eur, fx = None, c.fx
+    qrate, qsrc = per_eur(c.currency, table)
+    if c.currency != "EUR":
+        if qrate:
+            eur = {"rate": qrate, "source": qsrc}
+        else:
+            notes.append(f"Taux de change {c.currency}/EUR indisponible : le prix d'achat visé n'est pas converti en euros.")
+    if c.fin_currency != c.currency:
+        frate, fsrc = per_eur(c.fin_currency, table)
+        if frate and qrate:
+            fx = qrate / frate           # 1 unité de devise des comptes = qrate/frate unités de devise du cours
+            src = fsrc if qsrc == "—" else (qsrc if qsrc == fsrc else f"{fsrc} / {qsrc}")
+            notes = [n for n in notes if not n.startswith(("Taux de change", "États financiers en"))]
+            notes.append(f"Comptes en {c.fin_currency}, cours en {c.currency} : conversion au taux {src} "
+                         f"(1 {c.fin_currency} = {fnum(fx, 4)} {c.currency}).")
+    return replace(c, fx=fx, notes=notes), eur
 
 
 # --------------------------------------------------------------------------------------
@@ -394,7 +480,7 @@ def fetch_company(query: str, years: int = 5) -> Company:
             fh = yf.Ticker(f"{fin_currency}{currency}=X").history(period="5d")
             if fh is not None and not fh.empty:
                 fx = float(fh["Close"].dropna().iloc[-1])
-                notes.append(f"États financiers en {fin_currency}, cours en {currency} : conversion au taux actuel ({fnum(fx, 4)}).")
+                notes.append(f"États financiers en {fin_currency}, cours en {currency} : conversion nécessaire.")
         except Exception:
             fx = None
         if fx is None:
@@ -885,7 +971,7 @@ def crit_dcf(c: Company, p: Params, val: dict) -> Criterion:
                      data={"scenarios": s, "price": price, "ref": ref, "r": val["r"], "base": val["base"]}, details=lines)
 
 
-def crit_mos(c: Company, p: Params, val: dict) -> Criterion:
+def crit_mos(c: Company, p: Params, val: dict, eur: dict | None = None) -> Criterion:
     key, title = "marge", f"7 · Marge de sécurité ({fnum(p.margin_of_safety * 100, 0)} %)"
     bank = val.get("method") == "bank"
     w = 1.0 if bank else 2.0
@@ -901,9 +987,14 @@ def crit_mos(c: Company, p: Params, val: dict) -> Criterion:
     else:
         txt = (f"Prix d'achat visé : {fmoney(val['ref'], cur)} × (1 − {fnum(p.margin_of_safety * 100, 0)} %) = {fmoney(buy, cur)}. "
                f"Le cours est {fnum(gap * 100, 0)} % au-dessus : sans marge de sécurité, tu paies le prix fort.")
+    head = f"achat visé {fmoney(buy, cur, 0)}"
+    if eur and eur.get("rate") and cur != "EUR":
+        in_eur = buy / eur["rate"]
+        txt += f" Soit ≈ {fmoney(in_eur, 'EUR')} (taux {eur['source']} : 1 € = {fnum(eur['rate'], 4)} {cur})."
+        head += f" ≈ {fmoney(in_eur, 'EUR', 0)}"
     if bank:
         txt += " ⚠️ Prix issu d'une méthode approximative pour banque : à considérer comme un ordre de grandeur."
-    return Criterion(key, title, status, f"achat visé {fmoney(buy, cur, 0)}" + (" (approx.)" if bank else ""), txt, "valeur", w,
+    return Criterion(key, title, status, head + (" (approx.)" if bank else ""), txt, "valeur", w,
                      data={"buy": buy, "price": price, "ref": val["ref"]})
 
 
@@ -966,7 +1057,7 @@ def block_score(criteria: list[Criterion], block: str) -> float | None:
     return None if den == 0 else num / den * 100
 
 
-def global_opinion(c: Company, criteria: list[Criterion], val: dict, p: Params) -> Opinion:
+def _global_opinion(c: Company, criteria: list[Criterion], val: dict, p: Params) -> Opinion:
     q, v = block_score(criteria, "qualite"), block_score(criteria, "valeur")
     by = {cr.key: cr for cr in criteria}
     buy = val.get("buy_price") if val.get("ok") else None
@@ -1016,7 +1107,15 @@ def global_opinion(c: Company, criteria: list[Criterion], val: dict, p: Params) 
     return Opinion(level, title, text + target, q, v, buy, warnings)
 
 
-def analyze(c: Company, p: Params, peers: list[Peer], peers_origin: str = "") -> tuple[list[Criterion], dict, Opinion]:
+def global_opinion(c: Company, criteria: list[Criterion], val: dict, p: Params, eur: dict | None = None) -> Opinion:
+    op = _global_opinion(c, criteria, val, p)
+    if eur and eur.get("rate") and op.buy_price:
+        op = replace(op, buy_price_eur=op.buy_price / eur["rate"], eur_rate=eur["rate"], rate_source=eur["source"])
+    return op
+
+
+def analyze(c: Company, p: Params, peers: list[Peer], peers_origin: str = "",
+            eur: dict | None = None) -> tuple[list[Criterion], dict, Opinion]:
     val = compute_valuation(c, p)
     criteria = [
         crit_profitability(c, p),
@@ -1027,11 +1126,11 @@ def analyze(c: Company, p: Params, peers: list[Peer], peers_origin: str = "") ->
         crit_cash(c, p),
         crit_peers(c, p, peers, peers_origin),
         crit_dcf(c, p, val),
-        crit_mos(c, p, val),
+        crit_mos(c, p, val, eur),
         crit_peak(c, p),
         crit_price(c, p),
     ]
-    return criteria, val, global_opinion(c, criteria, val, p)
+    return criteria, val, global_opinion(c, criteria, val, p, eur)
 
 
 # --------------------------------------------------------------------------------------
@@ -1179,8 +1278,15 @@ def render_opinion(c: Company, op: Opinion):
                 help="Rentabilité, dette, dividende, cash.")
     m[1].metric("Attrait du prix", "n/d" if op.valuation is None else f"{fnum(op.valuation, 0)} / 100",
                 help="P/E vs concurrents, DCF, marge de sécurité.")
-    m[2].metric("Prix d'achat visé", fmoney(op.buy_price, c.currency) if op.buy_price else "n/d",
-                help="Valeur intrinsèque (scénario de référence) × (1 − marge de sécurité).")
+    if op.buy_price_eur is not None:
+        m[2].metric("Prix d'achat visé (en €)", fmoney(op.buy_price_eur, "EUR"),
+                    help="Valeur intrinsèque (scénario de référence) × (1 − marge de sécurité), converti en euros.")
+    else:
+        m[2].metric("Prix d'achat visé", fmoney(op.buy_price, c.currency) if op.buy_price else "n/d",
+                    help="Valeur intrinsèque (scénario de référence) × (1 − marge de sécurité).")
+    if op.buy_price_eur is not None:
+        st.caption(f"Soit {fmoney(op.buy_price, c.currency)} dans la devise de cotation · taux {op.rate_source} : "
+                   f"1 € = {fnum(op.eur_rate, 4)} {c.currency}")
     for w in op.warnings:
         st.warning(w, icon="⚠️")
 
@@ -1233,6 +1339,8 @@ def main():
         load_company.clear()        # nouvelle tentative : ne pas réutiliser une réponse incomplète
     if go_ and st.session_state.get("no_peers"):
         load_peers.clear()
+    if go_ or "ecb" not in st.session_state:
+        st.session_state["ecb"] = fetch_ecb_rates()      # taux officiels BCE, rechargés à chaque lancement d'analyse
     p = Params(years=years, margin_of_safety=mos, discount_rate=rate, growth_ref=growth,
                fcf_base={"Moyenne 3 ans": "avg3", "Dernière année": "last", "Moyenne 5 ans": "avg5"}[base_label],
                peers_manual=[s for s in re.split(r"[,\s;]+", peers_txt) if s])
@@ -1252,9 +1360,11 @@ def main():
 
     if force_fin:
         c = replace(c, force_financial=True)
-    criteria, val, op = analyze(c, p, peers, origin)
+    c, eur = apply_official_rates(c, st.session_state.get("ecb"))
+    criteria, val, op = analyze(c, p, peers, origin, eur)
     st.subheader(f"{c.name} · {c.symbol}")
-    st.caption(f"{c.sector or 'secteur n/d'} — {c.industry or 'industrie n/d'} · cours {fmoney(c.price, c.currency)} · "
+    price_eur = f" (≈ {fmoney(c.price / eur['rate'], 'EUR')})" if eur and c.price else ""
+    st.caption(f"{c.sector or 'secteur n/d'} — {c.industry or 'industrie n/d'} · cours {fmoney(c.price, c.currency)}{price_eur} · "
                f"capitalisation {fbig(c.market_cap, c.currency)}")
     render_opinion(c, op)
 
