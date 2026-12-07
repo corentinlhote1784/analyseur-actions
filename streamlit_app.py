@@ -21,9 +21,8 @@ from __future__ import annotations
 
 import math
 import re
-import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
@@ -110,13 +109,9 @@ class Company:
     news: list = field(default_factory=list)
     notes: list = field(default_factory=list)
     asof: pd.Timestamp = field(default_factory=pd.Timestamp.now)
-    force_financial: bool = False   # case cochée par l'utilisateur quand le secteur n'a pas pu être détecté
-    degraded: bool = False          # Yahoo n'a pas renvoyé la fiche détaillée de la société
 
     @property
     def is_financial(self) -> bool:
-        if self.force_financial:
-            return True
         ind = (self.industry or "").lower()
         return any(k in ind for k in FINANCIAL_KEYWORDS)
 
@@ -143,9 +138,6 @@ class Opinion:
     valuation: float | None
     buy_price: float | None
     warnings: list = field(default_factory=list)
-    buy_price_eur: float | None = None   # prix d'achat visé converti en euros (si cotée dans une autre devise)
-    eur_rate: float | None = None        # devise de cotation pour 1 €
-    rate_source: str = ""
 
 
 # --------------------------------------------------------------------------------------
@@ -189,88 +181,6 @@ def fpct(x, nd: int = 1) -> str:
 
 def _down(status: str) -> str:
     return {"good": "ok", "ok": "bad"}.get(status, status)
-
-
-# --------------------------------------------------------------------------------------
-# Taux de change officiels (Banque centrale européenne)
-# --------------------------------------------------------------------------------------
-ECB_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
-
-
-def fdate(iso: str) -> str:
-    """2026-12-04 -> 04/12/2026."""
-    parts = (iso or "").split("-")
-    return "/".join(reversed(parts)) if len(parts) == 3 else (iso or "date inconnue")
-
-
-def parse_ecb_xml(content: bytes) -> dict:
-    """Lit le flux « eurofxref-daily » : 1 € = x devise, par date de publication."""
-    root = ET.fromstring(content)
-    rates, date = {"EUR": 1.0}, ""
-    for el in root.iter():
-        if "time" in el.attrib and not date:
-            date = el.attrib["time"]
-        if "currency" in el.attrib and "rate" in el.attrib:
-            v = float(el.attrib["rate"])
-            if v > 0:
-                rates[el.attrib["currency"].upper()] = v
-    if len(rates) < 5:
-        raise ValueError("Flux BCE inattendu.")
-    return {"date": date, "rates": rates, "source": "BCE"}
-
-
-def fetch_ecb_rates(timeout: float = 8.0) -> dict | None:
-    """Taux de référence officiels de la BCE, publiés chaque jour ouvré vers 16 h (heure de Paris).
-    Appelé à chaque lancement d'analyse : le week-end ou avant 16 h, c'est le dernier taux publié. None si injoignable."""
-    import requests
-
-    for _ in range(2):
-        try:
-            r = requests.get(ECB_URL, timeout=timeout, headers={"User-Agent": "analyseur-actions"})
-            r.raise_for_status()
-            return parse_ecb_xml(r.content[:500_000])
-        except Exception:
-            continue
-    return None
-
-
-def per_eur(cur: str, table: dict | None) -> tuple[float | None, str]:
-    """Combien de `cur` pour 1 € ; (taux, source). BCE d'abord, Yahoo (non officiel) en secours."""
-    if cur == "EUR":
-        return 1.0, "—"
-    if table and cur in table["rates"]:
-        return table["rates"][cur], f"BCE du {fdate(table['date'])}"
-    try:
-        import yfinance as yf
-
-        h = yf.Ticker(f"EUR{cur}=X").history(period="5d")
-        if h is not None and not h.empty:
-            return float(h["Close"].dropna().iloc[-1]), "Yahoo (non officiel)"
-    except Exception:
-        pass
-    return None, ""
-
-
-def apply_official_rates(c: "Company", table: dict | None) -> tuple["Company", dict | None]:
-    """Remplace le taux comptes -> cours par le taux officiel et prépare la conversion en euros du cours.
-    Retourne (société, {"rate": devise de cotation pour 1 €, "source": ...} ou None si cotée en euros / taux introuvable)."""
-    notes = list(c.notes)
-    eur, fx = None, c.fx
-    qrate, qsrc = per_eur(c.currency, table)
-    if c.currency != "EUR":
-        if qrate:
-            eur = {"rate": qrate, "source": qsrc}
-        else:
-            notes.append(f"Taux de change {c.currency}/EUR indisponible : le prix d'achat visé n'est pas converti en euros.")
-    if c.fin_currency != c.currency:
-        frate, fsrc = per_eur(c.fin_currency, table)
-        if frate and qrate:
-            fx = qrate / frate           # 1 unité de devise des comptes = qrate/frate unités de devise du cours
-            src = fsrc if qsrc == "—" else (qsrc if qsrc == fsrc else f"{fsrc} / {qsrc}")
-            notes = [n for n in notes if not n.startswith(("Taux de change", "États financiers en"))]
-            notes.append(f"Comptes en {c.fin_currency}, cours en {c.currency} : conversion au taux {src} "
-                         f"(1 {c.fin_currency} = {fnum(fx, 4)} {c.currency}).")
-    return replace(c, fx=fx, notes=notes), eur
 
 
 # --------------------------------------------------------------------------------------
@@ -326,7 +236,6 @@ def build_frame(inc, bal, cf, by_year: bool) -> pd.DataFrame:
         "cash": (bal, ("CashCashEquivalentsAndShortTermInvestments", "CashAndCashEquivalents")),
         "equity": (bal, ("StockholdersEquity", "CommonStockEquity")),
         "common_equity": (bal, ("CommonStockEquity", "StockholdersEquity")),
-        "shares_bs": (bal, ("OrdinarySharesNumber", "ShareIssued")),
         "ocf": (cf, ("OperatingCashFlow",)),
         "capex": (cf, ("CapitalExpenditure",)),
         "fcf": (cf, ("FreeCashFlow",)),
@@ -376,56 +285,6 @@ def _parse_news(raw) -> list:
     return out[:6]
 
 
-def _get_info(t) -> dict:
-    """Fiche société Yahoo, avec une 2e tentative : sur un serveur en ligne, Yahoo la refuse souvent."""
-    import time
-
-    for attempt in range(2):
-        try:
-            info = t.get_info() or {}
-            if len(info) >= 5:
-                return info
-        except Exception:
-            pass
-        if attempt == 0:
-            time.sleep(1.5)
-    return {}
-
-
-def _fast(t, key: str):
-    """Donnée de secours via fast_info (autre point d'accès Yahoo, plus fiable) ; None si indisponible."""
-    try:
-        v = t.fast_info[key]
-        return v if v is not None else None
-    except Exception:
-        return None
-
-
-def _history_currency(t):
-    try:
-        return (t.get_history_metadata() or {}).get("currency")
-    except Exception:
-        return None
-
-
-def _search_profile(symbol: str) -> dict:
-    """Nom / secteur / industrie via la recherche Yahoo (secours quand la fiche société est refusée)."""
-    try:
-        import yfinance as yf
-
-        for q in yf.Search(symbol, max_results=8, news_count=0, lists_count=0).quotes:
-            if str(q.get("symbol", "")).upper() == symbol.upper():
-                return q
-    except Exception:
-        pass
-    return {}
-
-
-def _industry_key(industry: str) -> str:
-    """« Oil & Gas Integrated » -> « oil-gas-integrated » (clé d'industrie Yahoo)."""
-    return re.sub(r"[^a-z0-9]+", "-", (industry or "").lower().replace("&", " ")).strip("-")
-
-
 def fetch_company(query: str, years: int = 5) -> Company:
     import yfinance as yf
 
@@ -433,11 +292,11 @@ def fetch_company(query: str, years: int = 5) -> Company:
     symbol = resolve_symbol(query, notes)
     t = yf.Ticker(symbol)
 
-    info = _get_info(t)
-    degraded = len(info) < 5
-    if degraded:
-        notes.append("Yahoo n'a pas renvoyé la fiche détaillée de cette société (fréquent depuis un serveur en ligne). "
-                     "Nom, secteur, capitalisation ou concurrents peuvent manquer : clique de nouveau sur Analyser dans une minute pour réessayer.")
+    try:
+        info = t.get_info() or {}
+    except Exception:
+        info = {}
+        notes.append("Fiche société Yahoo indisponible : certaines données peuvent manquer.")
 
     # Prix (5 ans de cours pour le graphique et le P/E historique)
     prices = pd.Series(dtype=float)
@@ -454,24 +313,15 @@ def fetch_company(query: str, years: int = 5) -> Company:
             "(.PA Paris, .DE Xetra, .AS Amsterdam, .MI Milan, .L Londres…). Tu peux aussi saisir l'ISIN."
         )
 
-    currency = info.get("currency") or _fast(t, "currency") or _history_currency(t)
-    if not currency:
-        currency = "EUR"
-        notes.append("Devise de cotation inconnue : supposée en euros.")
-    price = (info.get("currentPrice") or info.get("regularMarketPrice") or (float(prices.iloc[-1]) if not prices.empty else None)
-             or _fast(t, "lastPrice"))
+    currency = info.get("currency") or "EUR"
+    price = info.get("currentPrice") or info.get("regularMarketPrice") or (float(prices.iloc[-1]) if not prices.empty else None)
     div_scale = 1.0
     if currency in SUBUNIT:
         currency, div_scale = SUBUNIT[currency]
         if price is not None:
             price = price / div_scale
         prices = prices / div_scale
-    fin_currency = info.get("financialCurrency")
-    if not fin_currency:
-        fin_currency = currency
-        if degraded:
-            notes.append("Devise des comptes inconnue : supposée identique à celle du cours. À vérifier "
-                         "(par exemple TotalEnergies publie ses comptes en dollars) : une erreur fausserait la valorisation.")
+    fin_currency = info.get("financialCurrency") or currency
 
     fx = 1.0
     if fin_currency != currency:
@@ -480,7 +330,7 @@ def fetch_company(query: str, years: int = 5) -> Company:
             fh = yf.Ticker(f"{fin_currency}{currency}=X").history(period="5d")
             if fh is not None and not fh.empty:
                 fx = float(fh["Close"].dropna().iloc[-1])
-                notes.append(f"États financiers en {fin_currency}, cours en {currency} : conversion nécessaire.")
+                notes.append(f"États financiers en {fin_currency}, cours en {currency} : conversion au taux actuel ({fnum(fx, 4)}).")
         except Exception:
             fx = None
         if fx is None:
@@ -514,29 +364,17 @@ def fetch_company(query: str, years: int = 5) -> Company:
     except Exception:
         news = []
 
-    shares = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding") or _fast(t, "shares")
-    mcap = info.get("marketCap") or _fast(t, "marketCap")
+    shares = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
+    mcap = info.get("marketCap")
     if not shares and mcap and price:
         shares = mcap / price
-    if not shares and not annual.empty and "shares_bs" in annual.columns and annual["shares_bs"].notna().any():
-        shares = float(annual["shares_bs"].dropna().iloc[-1])   # dernier recours : nombre d'actions du bilan
-    if not mcap and shares and price:
-        mcap = shares * price
-
-    profile = {} if (info.get("sector") and info.get("industry")) else _search_profile(symbol)
-    sector = info.get("sector") or profile.get("sector") or profile.get("sectorDisp") or ""
-    industry = info.get("industry") or profile.get("industry") or profile.get("industryDisp") or ""
-    name = info.get("longName") or info.get("shortName") or profile.get("longname") or profile.get("shortname") or symbol
-    if degraded and not industry:
-        notes.append("Secteur inconnu : la détection banque / assurance ne peut pas fonctionner. "
-                     "Si c'est une banque, coche « Traiter comme banque / assurance » dans la barre latérale.")
 
     return Company(
         symbol=symbol,
-        name=name,
-        sector=sector,
-        industry=industry,
-        industry_key=info.get("industryKey") or _industry_key(industry),
+        name=info.get("longName") or info.get("shortName") or symbol,
+        sector=info.get("sector") or "",
+        industry=info.get("industry") or "",
+        industry_key=info.get("industryKey") or "",
         quote_type=info.get("quoteType") or "EQUITY",
         currency=currency,
         fin_currency=fin_currency,
@@ -553,7 +391,6 @@ def fetch_company(query: str, years: int = 5) -> Company:
         news=news,
         notes=notes,
         asof=pd.Timestamp.now(),
-        degraded=degraded,
     )
 
 
@@ -971,7 +808,7 @@ def crit_dcf(c: Company, p: Params, val: dict) -> Criterion:
                      data={"scenarios": s, "price": price, "ref": ref, "r": val["r"], "base": val["base"]}, details=lines)
 
 
-def crit_mos(c: Company, p: Params, val: dict, eur: dict | None = None) -> Criterion:
+def crit_mos(c: Company, p: Params, val: dict) -> Criterion:
     key, title = "marge", f"7 · Marge de sécurité ({fnum(p.margin_of_safety * 100, 0)} %)"
     bank = val.get("method") == "bank"
     w = 1.0 if bank else 2.0
@@ -987,14 +824,9 @@ def crit_mos(c: Company, p: Params, val: dict, eur: dict | None = None) -> Crite
     else:
         txt = (f"Prix d'achat visé : {fmoney(val['ref'], cur)} × (1 − {fnum(p.margin_of_safety * 100, 0)} %) = {fmoney(buy, cur)}. "
                f"Le cours est {fnum(gap * 100, 0)} % au-dessus : sans marge de sécurité, tu paies le prix fort.")
-    head = f"achat visé {fmoney(buy, cur, 0)}"
-    if eur and eur.get("rate") and cur != "EUR":
-        in_eur = buy / eur["rate"]
-        txt += f" Soit ≈ {fmoney(in_eur, 'EUR')} (taux {eur['source']} : 1 € = {fnum(eur['rate'], 4)} {cur})."
-        head += f" ≈ {fmoney(in_eur, 'EUR', 0)}"
     if bank:
         txt += " ⚠️ Prix issu d'une méthode approximative pour banque : à considérer comme un ordre de grandeur."
-    return Criterion(key, title, status, head + (" (approx.)" if bank else ""), txt, "valeur", w,
+    return Criterion(key, title, status, f"achat visé {fmoney(buy, cur, 0)}" + (" (approx.)" if bank else ""), txt, "valeur", w,
                      data={"buy": buy, "price": price, "ref": val["ref"]})
 
 
@@ -1057,7 +889,7 @@ def block_score(criteria: list[Criterion], block: str) -> float | None:
     return None if den == 0 else num / den * 100
 
 
-def _global_opinion(c: Company, criteria: list[Criterion], val: dict, p: Params) -> Opinion:
+def global_opinion(c: Company, criteria: list[Criterion], val: dict, p: Params) -> Opinion:
     q, v = block_score(criteria, "qualite"), block_score(criteria, "valeur")
     by = {cr.key: cr for cr in criteria}
     buy = val.get("buy_price") if val.get("ok") else None
@@ -1107,15 +939,7 @@ def _global_opinion(c: Company, criteria: list[Criterion], val: dict, p: Params)
     return Opinion(level, title, text + target, q, v, buy, warnings)
 
 
-def global_opinion(c: Company, criteria: list[Criterion], val: dict, p: Params, eur: dict | None = None) -> Opinion:
-    op = _global_opinion(c, criteria, val, p)
-    if eur and eur.get("rate") and op.buy_price:
-        op = replace(op, buy_price_eur=op.buy_price / eur["rate"], eur_rate=eur["rate"], rate_source=eur["source"])
-    return op
-
-
-def analyze(c: Company, p: Params, peers: list[Peer], peers_origin: str = "",
-            eur: dict | None = None) -> tuple[list[Criterion], dict, Opinion]:
+def analyze(c: Company, p: Params, peers: list[Peer], peers_origin: str = "") -> tuple[list[Criterion], dict, Opinion]:
     val = compute_valuation(c, p)
     criteria = [
         crit_profitability(c, p),
@@ -1126,11 +950,11 @@ def analyze(c: Company, p: Params, peers: list[Peer], peers_origin: str = "",
         crit_cash(c, p),
         crit_peers(c, p, peers, peers_origin),
         crit_dcf(c, p, val),
-        crit_mos(c, p, val, eur),
+        crit_mos(c, p, val),
         crit_peak(c, p),
         crit_price(c, p),
     ]
-    return criteria, val, global_opinion(c, criteria, val, p, eur)
+    return criteria, val, global_opinion(c, criteria, val, p)
 
 
 # --------------------------------------------------------------------------------------
@@ -1278,15 +1102,8 @@ def render_opinion(c: Company, op: Opinion):
                 help="Rentabilité, dette, dividende, cash.")
     m[1].metric("Attrait du prix", "n/d" if op.valuation is None else f"{fnum(op.valuation, 0)} / 100",
                 help="P/E vs concurrents, DCF, marge de sécurité.")
-    if op.buy_price_eur is not None:
-        m[2].metric("Prix d'achat visé (en €)", fmoney(op.buy_price_eur, "EUR"),
-                    help="Valeur intrinsèque (scénario de référence) × (1 − marge de sécurité), converti en euros.")
-    else:
-        m[2].metric("Prix d'achat visé", fmoney(op.buy_price, c.currency) if op.buy_price else "n/d",
-                    help="Valeur intrinsèque (scénario de référence) × (1 − marge de sécurité).")
-    if op.buy_price_eur is not None:
-        st.caption(f"Soit {fmoney(op.buy_price, c.currency)} dans la devise de cotation · taux {op.rate_source} : "
-                   f"1 € = {fnum(op.eur_rate, 4)} {c.currency}")
+    m[2].metric("Prix d'achat visé", fmoney(op.buy_price, c.currency) if op.buy_price else "n/d",
+                help="Valeur intrinsèque (scénario de référence) × (1 − marge de sécurité).")
     for w in op.warnings:
         st.warning(w, icon="⚠️")
 
@@ -1318,8 +1135,6 @@ def main():
         auto_rate = st.checkbox("Coût du capital automatique", value=True,
                                 help="Taux sans risque 3 % + bêta × 5,5 %, borné entre 9 et 11 %. La vidéo utilise 9,62 %.")
         rate = None if auto_rate else st.slider("Coût du capital", 5.0, 15.0, 9.6, 0.1, format="%.1f %%") / 100
-        force_fin = st.checkbox("Traiter comme banque / assurance", value=False,
-                                help="À cocher si le secteur n'a pas pu être détecté (message d'avertissement) et que la société est une banque ou un assureur.")
         peers_txt = st.text_input("Concurrents (optionnel)", placeholder="SHEL.L, XOM, BP.L",
                                   help="Tickers séparés par des virgules. Vide = détection automatique.")
 
@@ -1335,12 +1150,6 @@ def main():
         st.info("Saisis un ticker (ex. **TTE.PA** pour TotalEnergies, **MC.PA**, **AAPL**) ou un ISIN (ex. **FR0000120271**).")
         return
 
-    if go_ and st.session_state.get("degraded"):
-        load_company.clear()        # nouvelle tentative : ne pas réutiliser une réponse incomplète
-    if go_ and st.session_state.get("no_peers"):
-        load_peers.clear()
-    if go_ or "ecb" not in st.session_state:
-        st.session_state["ecb"] = fetch_ecb_rates()      # taux officiels BCE, rechargés à chaque lancement d'analyse
     p = Params(years=years, margin_of_safety=mos, discount_rate=rate, growth_ref=growth,
                fcf_base={"Moyenne 3 ans": "avg3", "Dernière année": "last", "Moyenne 5 ans": "avg5"}[base_label],
                peers_manual=[s for s in re.split(r"[,\s;]+", peers_txt) if s])
@@ -1348,8 +1157,6 @@ def main():
         with st.spinner("Récupération des données…"):
             c = load_company(query, years)
             peers, origin = load_peers(c.symbol, c.name, c.industry_key, tuple(p.peers_manual))
-            st.session_state["degraded"] = c.degraded
-            st.session_state["no_peers"] = not peers
     except Exception as e:  # noqa: BLE001
         msg = str(e)
         if any(k in msg.lower() for k in ("too many requests", "rate limit", "ratelimit", "429")):
@@ -1358,13 +1165,9 @@ def main():
         st.error(msg)
         return
 
-    if force_fin:
-        c = replace(c, force_financial=True)
-    c, eur = apply_official_rates(c, st.session_state.get("ecb"))
-    criteria, val, op = analyze(c, p, peers, origin, eur)
+    criteria, val, op = analyze(c, p, peers, origin)
     st.subheader(f"{c.name} · {c.symbol}")
-    price_eur = f" (≈ {fmoney(c.price / eur['rate'], 'EUR')})" if eur and c.price else ""
-    st.caption(f"{c.sector or 'secteur n/d'} — {c.industry or 'industrie n/d'} · cours {fmoney(c.price, c.currency)}{price_eur} · "
+    st.caption(f"{c.sector or 'secteur n/d'} — {c.industry or 'industrie n/d'} · cours {fmoney(c.price, c.currency)} · "
                f"capitalisation {fbig(c.market_cap, c.currency)}")
     render_opinion(c, op)
 
