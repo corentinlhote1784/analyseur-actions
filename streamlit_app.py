@@ -306,6 +306,57 @@ def resolve_symbol(query: str, notes: list) -> str:
     return qu
 
 
+TICKER_RE = re.compile(r"^[A-Z0-9^][A-Z0-9.\-=^]{0,14}$")
+
+
+def search_companies(query: str, limit: int = 10) -> list[dict] | None:
+    """Recherche Yahoo par nom d'entreprise (ou ticker). Retourne les titres trouvés, ou None si la recherche est indisponible."""
+    import yfinance as yf
+
+    try:
+        quotes = yf.Search(query, max_results=limit, news_count=0, lists_count=0).quotes
+    except Exception:
+        return None
+    out, seen = [], set()
+    for r in quotes or []:
+        sym = r.get("symbol")
+        if not sym or sym in seen:
+            continue
+        seen.add(sym)
+        out.append({"symbol": sym, "name": r.get("longname") or r.get("shortname") or sym,
+                    "exchange": r.get("exchDisp") or r.get("exchange") or "", "kind": r.get("quoteType") or "",
+                    "sector": r.get("sector") or "", "industry": r.get("industry") or ""})
+    return out
+
+
+def interpret_query(text: str) -> tuple[str, object]:
+    """Que veut dire ce que l'utilisateur a saisi ?
+    ("symbol", ticker_ou_isin) : analyser directement · ("choices", [sociétés]) : proposer un choix ·
+    ("error", message) : rien d'exploitable."""
+    t = (text or "").strip()
+    compact = t.upper().replace(" ", "")
+    if ISIN_RE.match(compact):
+        return "symbol", t
+    found = search_companies(t)
+    tickerish = bool(TICKER_RE.match(compact)) and " " not in t
+    if found is None:                                    # recherche Yahoo indisponible
+        if tickerish:
+            return "symbol", t
+        return "error", ("La recherche par nom est momentanément indisponible (Yahoo Finance ne répond pas). "
+                         "Réessaie dans une minute ou saisis directement le ticker (ex. TTE.PA).")
+    if found and found[0]["symbol"].upper() == compact:   # c'est déjà un ticker exact
+        return "symbol", found[0]["symbol"]
+    shares = [r for r in found if r["kind"] == "EQUITY"]
+    if len(shares) == 1:
+        return "symbol", shares[0]["symbol"]
+    if shares:
+        return "choices", shares
+    if any(r["symbol"].upper() == compact for r in found) or tickerish:
+        return "symbol", t                               # ticker que la recherche ne connaît pas : on tente tel quel
+    return "error", (f"Aucune action trouvée pour « {t} ». Essaie le nom complet (ex. LVMH, Air Liquide), "
+                     "le ticker (ex. MC.PA) ou l'ISIN. Les fonds et ETF ne sont pas analysés par cette méthode.")
+
+
 def _pick(df, *names):
     if df is None or getattr(df, "empty", True):
         return None
@@ -1491,6 +1542,25 @@ def render_glossary():
             st.markdown(f"**{t}** : {d}")
 
 
+def render_choices(choices: list[dict]):
+    """Liste de sociétés trouvées par nom : l'utilisateur choisit la bonne place de cotation."""
+    import streamlit as st
+
+    st.markdown("**Plusieurs sociétés correspondent à ta recherche : choisis la bonne.**")
+    labels = [f"{r['name']} — {r['symbol']}" + (f" · {r['exchange']}" if r["exchange"] else "")
+              + (f" · {r['industry']}" if r["industry"] else "") for r in choices]
+    with st.form("pick"):
+        idx = st.radio("Société", list(range(len(choices))), format_func=lambda i: labels[i], label_visibility="collapsed")
+        ok = st.form_submit_button("Analyser cette société", type="primary")
+    st.caption("Une même entreprise peut être cotée sur plusieurs places (ex. Paris et New York) : "
+               "le cours, la devise et les concurrents changent selon la place choisie.")
+    if ok:
+        st.session_state["query"] = choices[idx]["symbol"]
+        st.session_state["search_note"] = f"Recherche : {choices[idx]['name']} → {choices[idx]['symbol']}"
+        st.session_state.pop("choices", None)
+        st.rerun()
+
+
 def render_beginner_guide():
     import streamlit as st
 
@@ -1574,7 +1644,7 @@ def main():
         return fetch_peers(symbol, name, industry_key, manual)
 
     st.title("📈 Analyseur d'actions")
-    st.caption("Méthode Buffett : ticker ou ISIN → analyse sur plusieurs années, un avis par critère et un avis global. "
+    st.caption("Méthode Buffett : nom d'entreprise, ticker ou ISIN → analyse sur plusieurs années, un avis par critère et un avis global. "
                "Données Yahoo Finance, parfois incomplètes. Ceci n'est pas un conseil en investissement.")
 
     with st.sidebar:
@@ -1596,16 +1666,37 @@ def main():
 
     with st.form("search"):
         c1, c2 = st.columns([4, 1])
-        q = c1.text_input("Ticker ou ISIN", value=st.session_state.get("query", ""), placeholder="TTE.PA  ·  AAPL  ·  FR0000120271",
+        q = c1.text_input("Nom, ticker ou ISIN", value=st.session_state.get("query", ""),
+                          placeholder="Nom d'entreprise  ·  TTE.PA  ·  AAPL  ·  FR0000120271",
                           label_visibility="collapsed")
         go_ = c2.form_submit_button("Analyser", type="primary", width="stretch")
     if go_ and q.strip():
-        st.session_state["query"] = q.strip()
+        st.session_state.pop("choices", None)
+        st.session_state.pop("search_note", None)
+        with st.spinner("Recherche de la société…"):
+            kind, payload = interpret_query(q.strip())
+        if kind == "symbol":
+            st.session_state["query"] = str(payload).strip()
+            if str(payload).strip().upper() != q.strip().upper() and not ISIN_RE.match(q.strip().upper().replace(" ", "")):
+                st.session_state["search_note"] = f"Recherche « {q.strip()} » → {str(payload).strip()}"
+        elif kind == "choices":
+            st.session_state["choices"] = payload
+        else:
+            st.session_state.pop("query", None)
+            st.error(str(payload))
+            render_glossary()
+            return
+    if st.session_state.get("choices"):
+        render_choices(st.session_state["choices"])
+        return
     query = st.session_state.get("query")
     if not query:
-        st.info("Saisis un ticker (ex. **TTE.PA** pour TotalEnergies, **MC.PA**, **AAPL**) ou un ISIN (ex. **FR0000120271**).")
+        st.info("Saisis le **nom d'une entreprise** (ex. **TotalEnergies**, **LVMH**, **Apple**), un ticker (ex. **TTE.PA**, **AAPL**) "
+                "ou un ISIN (ex. **FR0000120271**).")
         render_glossary()
         return
+    if st.session_state.get("search_note"):
+        st.caption(f"🔎 {st.session_state['search_note']}")
 
     if go_ and st.session_state.get("degraded"):
         load_company.clear()        # nouvelle tentative : ne pas réutiliser une réponse incomplète
