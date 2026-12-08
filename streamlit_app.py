@@ -21,8 +21,9 @@ from __future__ import annotations
 
 import math
 import re
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pandas as pd
@@ -109,9 +110,13 @@ class Company:
     news: list = field(default_factory=list)
     notes: list = field(default_factory=list)
     asof: pd.Timestamp = field(default_factory=pd.Timestamp.now)
+    force_financial: bool = False   # case cochée par l'utilisateur quand le secteur n'a pas pu être détecté
+    degraded: bool = False          # Yahoo n'a pas renvoyé la fiche détaillée de la société
 
     @property
     def is_financial(self) -> bool:
+        if self.force_financial:
+            return True
         ind = (self.industry or "").lower()
         return any(k in ind for k in FINANCIAL_KEYWORDS)
 
@@ -138,6 +143,9 @@ class Opinion:
     valuation: float | None
     buy_price: float | None
     warnings: list = field(default_factory=list)
+    buy_price_eur: float | None = None   # prix d'achat visé converti en euros (si cotée dans une autre devise)
+    eur_rate: float | None = None        # devise de cotation pour 1 €
+    rate_source: str = ""
 
 
 # --------------------------------------------------------------------------------------
@@ -181,6 +189,88 @@ def fpct(x, nd: int = 1) -> str:
 
 def _down(status: str) -> str:
     return {"good": "ok", "ok": "bad"}.get(status, status)
+
+
+# --------------------------------------------------------------------------------------
+# Taux de change officiels (Banque centrale européenne)
+# --------------------------------------------------------------------------------------
+ECB_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
+
+
+def fdate(iso: str) -> str:
+    """2026-12-04 -> 04/12/2026."""
+    parts = (iso or "").split("-")
+    return "/".join(reversed(parts)) if len(parts) == 3 else (iso or "date inconnue")
+
+
+def parse_ecb_xml(content: bytes) -> dict:
+    """Lit le flux « eurofxref-daily » : 1 € = x devise, par date de publication."""
+    root = ET.fromstring(content)
+    rates, date = {"EUR": 1.0}, ""
+    for el in root.iter():
+        if "time" in el.attrib and not date:
+            date = el.attrib["time"]
+        if "currency" in el.attrib and "rate" in el.attrib:
+            v = float(el.attrib["rate"])
+            if v > 0:
+                rates[el.attrib["currency"].upper()] = v
+    if len(rates) < 5:
+        raise ValueError("Flux BCE inattendu.")
+    return {"date": date, "rates": rates, "source": "BCE"}
+
+
+def fetch_ecb_rates(timeout: float = 8.0) -> dict | None:
+    """Taux de référence officiels de la BCE, publiés chaque jour ouvré vers 16 h (heure de Paris).
+    Appelé à chaque lancement d'analyse : le week-end ou avant 16 h, c'est le dernier taux publié. None si injoignable."""
+    import requests
+
+    for _ in range(2):
+        try:
+            r = requests.get(ECB_URL, timeout=timeout, headers={"User-Agent": "analyseur-actions"})
+            r.raise_for_status()
+            return parse_ecb_xml(r.content[:500_000])
+        except Exception:
+            continue
+    return None
+
+
+def per_eur(cur: str, table: dict | None) -> tuple[float | None, str]:
+    """Combien de `cur` pour 1 € ; (taux, source). BCE d'abord, Yahoo (non officiel) en secours."""
+    if cur == "EUR":
+        return 1.0, "—"
+    if table and cur in table["rates"]:
+        return table["rates"][cur], f"BCE du {fdate(table['date'])}"
+    try:
+        import yfinance as yf
+
+        h = yf.Ticker(f"EUR{cur}=X").history(period="5d")
+        if h is not None and not h.empty:
+            return float(h["Close"].dropna().iloc[-1]), "Yahoo (non officiel)"
+    except Exception:
+        pass
+    return None, ""
+
+
+def apply_official_rates(c: "Company", table: dict | None) -> tuple["Company", dict | None]:
+    """Remplace le taux comptes -> cours par le taux officiel et prépare la conversion en euros du cours.
+    Retourne (société, {"rate": devise de cotation pour 1 €, "source": ...} ou None si cotée en euros / taux introuvable)."""
+    notes = list(c.notes)
+    eur, fx = None, c.fx
+    qrate, qsrc = per_eur(c.currency, table)
+    if c.currency != "EUR":
+        if qrate:
+            eur = {"rate": qrate, "source": qsrc}
+        else:
+            notes.append(f"Taux de change {c.currency}/EUR indisponible : le prix d'achat visé n'est pas converti en euros.")
+    if c.fin_currency != c.currency:
+        frate, fsrc = per_eur(c.fin_currency, table)
+        if frate and qrate:
+            fx = qrate / frate           # 1 unité de devise des comptes = qrate/frate unités de devise du cours
+            src = fsrc if qsrc == "—" else (qsrc if qsrc == fsrc else f"{fsrc} / {qsrc}")
+            notes = [n for n in notes if not n.startswith(("Taux de change", "États financiers en"))]
+            notes.append(f"Comptes en {c.fin_currency}, cours en {c.currency} : conversion au taux {src} "
+                         f"(1 {c.fin_currency} = {fnum(fx, 4)} {c.currency}).")
+    return replace(c, fx=fx, notes=notes), eur
 
 
 # --------------------------------------------------------------------------------------
@@ -236,6 +326,7 @@ def build_frame(inc, bal, cf, by_year: bool) -> pd.DataFrame:
         "cash": (bal, ("CashCashEquivalentsAndShortTermInvestments", "CashAndCashEquivalents")),
         "equity": (bal, ("StockholdersEquity", "CommonStockEquity")),
         "common_equity": (bal, ("CommonStockEquity", "StockholdersEquity")),
+        "shares_bs": (bal, ("OrdinarySharesNumber", "ShareIssued")),
         "ocf": (cf, ("OperatingCashFlow",)),
         "capex": (cf, ("CapitalExpenditure",)),
         "fcf": (cf, ("FreeCashFlow",)),
@@ -285,6 +376,56 @@ def _parse_news(raw) -> list:
     return out[:6]
 
 
+def _get_info(t) -> dict:
+    """Fiche société Yahoo, avec une 2e tentative : sur un serveur en ligne, Yahoo la refuse souvent."""
+    import time
+
+    for attempt in range(2):
+        try:
+            info = t.get_info() or {}
+            if len(info) >= 5:
+                return info
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(1.5)
+    return {}
+
+
+def _fast(t, key: str):
+    """Donnée de secours via fast_info (autre point d'accès Yahoo, plus fiable) ; None si indisponible."""
+    try:
+        v = t.fast_info[key]
+        return v if v is not None else None
+    except Exception:
+        return None
+
+
+def _history_currency(t):
+    try:
+        return (t.get_history_metadata() or {}).get("currency")
+    except Exception:
+        return None
+
+
+def _search_profile(symbol: str) -> dict:
+    """Nom / secteur / industrie via la recherche Yahoo (secours quand la fiche société est refusée)."""
+    try:
+        import yfinance as yf
+
+        for q in yf.Search(symbol, max_results=8, news_count=0, lists_count=0).quotes:
+            if str(q.get("symbol", "")).upper() == symbol.upper():
+                return q
+    except Exception:
+        pass
+    return {}
+
+
+def _industry_key(industry: str) -> str:
+    """« Oil & Gas Integrated » -> « oil-gas-integrated » (clé d'industrie Yahoo)."""
+    return re.sub(r"[^a-z0-9]+", "-", (industry or "").lower().replace("&", " ")).strip("-")
+
+
 def fetch_company(query: str, years: int = 5) -> Company:
     import yfinance as yf
 
@@ -292,11 +433,11 @@ def fetch_company(query: str, years: int = 5) -> Company:
     symbol = resolve_symbol(query, notes)
     t = yf.Ticker(symbol)
 
-    try:
-        info = t.get_info() or {}
-    except Exception:
-        info = {}
-        notes.append("Fiche société Yahoo indisponible : certaines données peuvent manquer.")
+    info = _get_info(t)
+    degraded = len(info) < 5
+    if degraded:
+        notes.append("Yahoo n'a pas renvoyé la fiche détaillée de cette société (fréquent depuis un serveur en ligne). "
+                     "Nom, secteur, capitalisation ou concurrents peuvent manquer : clique de nouveau sur Analyser dans une minute pour réessayer.")
 
     # Prix (5 ans de cours pour le graphique et le P/E historique)
     prices = pd.Series(dtype=float)
@@ -313,15 +454,24 @@ def fetch_company(query: str, years: int = 5) -> Company:
             "(.PA Paris, .DE Xetra, .AS Amsterdam, .MI Milan, .L Londres…). Tu peux aussi saisir l'ISIN."
         )
 
-    currency = info.get("currency") or "EUR"
-    price = info.get("currentPrice") or info.get("regularMarketPrice") or (float(prices.iloc[-1]) if not prices.empty else None)
+    currency = info.get("currency") or _fast(t, "currency") or _history_currency(t)
+    if not currency:
+        currency = "EUR"
+        notes.append("Devise de cotation inconnue : supposée en euros.")
+    price = (info.get("currentPrice") or info.get("regularMarketPrice") or (float(prices.iloc[-1]) if not prices.empty else None)
+             or _fast(t, "lastPrice"))
     div_scale = 1.0
     if currency in SUBUNIT:
         currency, div_scale = SUBUNIT[currency]
         if price is not None:
             price = price / div_scale
         prices = prices / div_scale
-    fin_currency = info.get("financialCurrency") or currency
+    fin_currency = info.get("financialCurrency")
+    if not fin_currency:
+        fin_currency = currency
+        if degraded:
+            notes.append("Devise des comptes inconnue : supposée identique à celle du cours. À vérifier "
+                         "(par exemple TotalEnergies publie ses comptes en dollars) : une erreur fausserait la valorisation.")
 
     fx = 1.0
     if fin_currency != currency:
@@ -330,7 +480,7 @@ def fetch_company(query: str, years: int = 5) -> Company:
             fh = yf.Ticker(f"{fin_currency}{currency}=X").history(period="5d")
             if fh is not None and not fh.empty:
                 fx = float(fh["Close"].dropna().iloc[-1])
-                notes.append(f"États financiers en {fin_currency}, cours en {currency} : conversion au taux actuel ({fnum(fx, 4)}).")
+                notes.append(f"États financiers en {fin_currency}, cours en {currency} : conversion nécessaire.")
         except Exception:
             fx = None
         if fx is None:
@@ -364,17 +514,29 @@ def fetch_company(query: str, years: int = 5) -> Company:
     except Exception:
         news = []
 
-    shares = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
-    mcap = info.get("marketCap")
+    shares = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding") or _fast(t, "shares")
+    mcap = info.get("marketCap") or _fast(t, "marketCap")
     if not shares and mcap and price:
         shares = mcap / price
+    if not shares and not annual.empty and "shares_bs" in annual.columns and annual["shares_bs"].notna().any():
+        shares = float(annual["shares_bs"].dropna().iloc[-1])   # dernier recours : nombre d'actions du bilan
+    if not mcap and shares and price:
+        mcap = shares * price
+
+    profile = {} if (info.get("sector") and info.get("industry")) else _search_profile(symbol)
+    sector = info.get("sector") or profile.get("sector") or profile.get("sectorDisp") or ""
+    industry = info.get("industry") or profile.get("industry") or profile.get("industryDisp") or ""
+    name = info.get("longName") or info.get("shortName") or profile.get("longname") or profile.get("shortname") or symbol
+    if degraded and not industry:
+        notes.append("Secteur inconnu : la détection banque / assurance ne peut pas fonctionner. "
+                     "Si c'est une banque, coche « Traiter comme banque / assurance » dans la barre latérale.")
 
     return Company(
         symbol=symbol,
-        name=info.get("longName") or info.get("shortName") or symbol,
-        sector=info.get("sector") or "",
-        industry=info.get("industry") or "",
-        industry_key=info.get("industryKey") or "",
+        name=name,
+        sector=sector,
+        industry=industry,
+        industry_key=info.get("industryKey") or _industry_key(industry),
         quote_type=info.get("quoteType") or "EQUITY",
         currency=currency,
         fin_currency=fin_currency,
@@ -391,6 +553,7 @@ def fetch_company(query: str, years: int = 5) -> Company:
         news=news,
         notes=notes,
         asof=pd.Timestamp.now(),
+        degraded=degraded,
     )
 
 
@@ -808,7 +971,7 @@ def crit_dcf(c: Company, p: Params, val: dict) -> Criterion:
                      data={"scenarios": s, "price": price, "ref": ref, "r": val["r"], "base": val["base"]}, details=lines)
 
 
-def crit_mos(c: Company, p: Params, val: dict) -> Criterion:
+def crit_mos(c: Company, p: Params, val: dict, eur: dict | None = None) -> Criterion:
     key, title = "marge", f"7 · Marge de sécurité ({fnum(p.margin_of_safety * 100, 0)} %)"
     bank = val.get("method") == "bank"
     w = 1.0 if bank else 2.0
@@ -824,9 +987,14 @@ def crit_mos(c: Company, p: Params, val: dict) -> Criterion:
     else:
         txt = (f"Prix d'achat visé : {fmoney(val['ref'], cur)} × (1 − {fnum(p.margin_of_safety * 100, 0)} %) = {fmoney(buy, cur)}. "
                f"Le cours est {fnum(gap * 100, 0)} % au-dessus : sans marge de sécurité, tu paies le prix fort.")
+    head = f"achat visé {fmoney(buy, cur, 0)}"
+    if eur and eur.get("rate") and cur != "EUR":
+        in_eur = buy / eur["rate"]
+        txt += f" Soit ≈ {fmoney(in_eur, 'EUR')} (taux {eur['source']} : 1 € = {fnum(eur['rate'], 4)} {cur})."
+        head += f" ≈ {fmoney(in_eur, 'EUR', 0)}"
     if bank:
         txt += " ⚠️ Prix issu d'une méthode approximative pour banque : à considérer comme un ordre de grandeur."
-    return Criterion(key, title, status, f"achat visé {fmoney(buy, cur, 0)}" + (" (approx.)" if bank else ""), txt, "valeur", w,
+    return Criterion(key, title, status, head + (" (approx.)" if bank else ""), txt, "valeur", w,
                      data={"buy": buy, "price": price, "ref": val["ref"]})
 
 
@@ -889,7 +1057,7 @@ def block_score(criteria: list[Criterion], block: str) -> float | None:
     return None if den == 0 else num / den * 100
 
 
-def global_opinion(c: Company, criteria: list[Criterion], val: dict, p: Params) -> Opinion:
+def _global_opinion(c: Company, criteria: list[Criterion], val: dict, p: Params) -> Opinion:
     q, v = block_score(criteria, "qualite"), block_score(criteria, "valeur")
     by = {cr.key: cr for cr in criteria}
     buy = val.get("buy_price") if val.get("ok") else None
@@ -939,7 +1107,15 @@ def global_opinion(c: Company, criteria: list[Criterion], val: dict, p: Params) 
     return Opinion(level, title, text + target, q, v, buy, warnings)
 
 
-def analyze(c: Company, p: Params, peers: list[Peer], peers_origin: str = "") -> tuple[list[Criterion], dict, Opinion]:
+def global_opinion(c: Company, criteria: list[Criterion], val: dict, p: Params, eur: dict | None = None) -> Opinion:
+    op = _global_opinion(c, criteria, val, p)
+    if eur and eur.get("rate") and op.buy_price:
+        op = replace(op, buy_price_eur=op.buy_price / eur["rate"], eur_rate=eur["rate"], rate_source=eur["source"])
+    return op
+
+
+def analyze(c: Company, p: Params, peers: list[Peer], peers_origin: str = "",
+            eur: dict | None = None) -> tuple[list[Criterion], dict, Opinion]:
     val = compute_valuation(c, p)
     criteria = [
         crit_profitability(c, p),
@@ -950,11 +1126,226 @@ def analyze(c: Company, p: Params, peers: list[Peer], peers_origin: str = "") ->
         crit_cash(c, p),
         crit_peers(c, p, peers, peers_origin),
         crit_dcf(c, p, val),
-        crit_mos(c, p, val),
+        crit_mos(c, p, val, eur),
         crit_peak(c, p),
         crit_price(c, p),
     ]
-    return criteria, val, global_opinion(c, criteria, val, p)
+    return criteria, val, global_opinion(c, criteria, val, p, eur)
+
+
+# --------------------------------------------------------------------------------------
+# Pédagogie : explications pour débutants (une fiche par critère + lexique)
+# --------------------------------------------------------------------------------------
+# Chaque fiche : quoi (c'est quoi ?), pourquoi (pourquoi ça compte), lire (comment lire le résultat),
+# sens (ce que veut dire l'avis : good / ok / bad), piege (à se méfier), termes (mots à connaître).
+EXPLAIN = {
+    "actu": {
+        "quoi": "On regarde combien l'entreprise garde de bénéfice une fois TOUTES ses dépenses payées (salaires, matières, impôts, intérêts…). "
+                "C'est la « marge nette » : le bénéfice qui reste pour 100 € de ventes.",
+        "pourquoi": "Deux entreprises qui vendent autant peuvent gagner très différemment. Une marge élevée et stable montre que l'entreprise sait "
+                    "bien vendre et bien gérer ses coûts. Une marge qui s'effondre est un signal d'alerte, même si les ventes progressent.",
+        "lire": f"À partir de {fnum(MARGIN_GOOD, 0)} € de bénéfice pour 100 € de ventes : bon. Entre {fnum(MARGIN_OK, 0)} et {fnum(MARGIN_GOOD, 0)} € : moyen. "
+                f"Sous {fnum(MARGIN_OK, 0)} € : faible. On compare aussi à la moyenne des années précédentes et au dernier trimestre.",
+        "sens": {"good": "L'entreprise garde une bonne part de ce qu'elle vend : son activité est rentable.",
+                 "ok": "L'entreprise gagne de l'argent, mais la marge est modeste : peu de coussin si les coûts montent.",
+                 "bad": "Il reste très peu (ou rien) sur chaque 100 € vendus : l'activité est fragile ou en difficulté."},
+        "piege": "Les « bons » niveaux dépendent du métier : un supermarché vit avec 2-3 %, un éditeur de logiciels peut dépasser 20 %. "
+                 "Compare surtout l'évolution dans le temps.",
+        "termes": ["Chiffre d'affaires", "Résultat net", "Marge nette", "Exercice", "Trimestre"],
+    },
+    "ethique": {
+        "quoi": "Un simple repérage : l'application signale si le secteur de l'entreprise est souvent jugé controversé (énergies fossiles, armement, tabac, jeux d'argent…).",
+        "pourquoi": "Les chiffres ne disent rien de la morale. Une entreprise peut être très rentable et ne pas correspondre à tes valeurs. "
+                    "C'est à toi de décider, c'est pourquoi ce point n'est pas noté.",
+        "lire": "Pas de note : c'est une information. « Aucun secteur sensible détecté » veut seulement dire que les mots-clés du secteur ne correspondent à aucune liste, pas que l'entreprise est irréprochable.",
+        "sens": {"info": "Information seulement : à toi de juger si ça te convient."},
+        "piege": "La détection est automatique et repose sur le secteur Yahoo : fais tes propres recherches sur les pratiques de l'entreprise.",
+        "termes": ["Secteur"],
+    },
+    "dette": {
+        "quoi": "On compare ce que l'entreprise doit (ses dettes) à ce qui lui appartient vraiment (ses fonds propres). "
+                "C'est le ratio dette / fonds propres, appelé « D/E ». Image : une maison achetée 100 000 € avec 50 000 € d'apport et 50 000 € de prêt a un D/E de 1.",
+        "pourquoi": "Une entreprise très endettée doit rembourser quoi qu'il arrive, même quand ses affaires vont mal. Une entreprise peu endettée résiste mieux aux crises.",
+        "lire": f"D/E sous {fnum(DE_GOOD, 1)} : solide. Entre {fnum(DE_GOOD, 1)} et {fnum(DE_OK, 1)} : correct mais à surveiller. Au-dessus de {fnum(DE_OK, 1)} : endettement élevé. "
+                "Dans la vidéo, 0,48 est présenté comme « solide ». On regarde aussi si le ratio baisse ou monte sur 5 ans.",
+        "sens": {"good": "Les dettes sont petites par rapport aux fonds propres : l'entreprise a de la marge de manœuvre.",
+                 "ok": "L'endettement est acceptable, mais il faut surveiller qu'il n'augmente pas.",
+                 "bad": "Les dettes pèsent lourd : en cas de coup dur, l'entreprise peut avoir du mal à suivre."},
+        "piege": "Certains secteurs (immobilier, services publics) vivent normalement avec plus de dettes. Pour les banques et assurances, ce ratio n'a pas de sens : il est ignoré.",
+        "termes": ["Dette", "Fonds propres", "D/E (dette / fonds propres)", "Banque / assurance"],
+    },
+    "dividende": {
+        "quoi": "Le dividende est la part des bénéfices que l'entreprise verse à ses actionnaires, en argent. "
+                "Le « rendement » est ce dividende annuel rapporté au prix de l'action (4,5 % = 4,50 € par an pour 100 € investis).",
+        "pourquoi": "Un dividende versé chaque année, et qui augmente, montre que l'entreprise gagne vraiment de l'argent et qu'elle est confiante. "
+                    "Un dividende réduit ou supprimé est un signal d'alerte.",
+        "lire": "Bon : le dividende augmente d'année en année (ou d'au moins 3 % par an en moyenne). Moyen : versé mais irrégulier. "
+                "Faible : baisse nette ou dividende suspendu. Sans dividende : critère neutre, ni bonus ni malus.",
+        "sens": {"good": "Dividende régulier et en hausse : l'entreprise partage ses profits de façon durable.",
+                 "ok": "Dividende versé, mais sans progression claire.",
+                 "bad": "Dividende réduit ou supprimé : l'entreprise a peut-être des difficultés."},
+        "piege": "Un rendement très élevé n'est pas forcément une bonne nouvelle : il peut venir d'un cours qui s'est effondré. Regarde la régularité, pas seulement le pourcentage.",
+        "termes": ["Dividende", "Rendement du dividende"],
+    },
+    "roe": {
+        "quoi": "Le ROE mesure combien l'entreprise gagne chaque année pour 100 € de fonds propres. Pour les banques et assurances, c'est LE critère de solidité, "
+                "à la place de la dette (leur métier consiste justement à manier de la dette).",
+        "pourquoi": "Un ROE élevé veut dire que chaque euro investi par les actionnaires est bien utilisé. Il doit dépasser le coût du capital, sinon l'entreprise détruit de la valeur.",
+        "lire": "ROE moyen ≥ 10 % : bon. Entre 6 et 10 % : moyen. Sous 6 % : faible.",
+        "sens": {"good": "La banque gagne bien sa vie avec l'argent des actionnaires.",
+                 "ok": "Rentabilité correcte mais sans plus.",
+                 "bad": "Rentabilité insuffisante par rapport à ce qu'exigent les actionnaires."},
+        "piege": "Un ROE gonflé peut venir d'un fort endettement. Les banques sont très endettées par nature.",
+        "termes": ["ROE", "Fonds propres", "Coût du capital", "Banque / assurance"],
+    },
+    "cash": {
+        "quoi": "Le « free cash flow » (FCF) est l'argent réellement disponible après avoir payé l'activité ET les investissements (usines, machines…). "
+                "C'est ce qui permet de payer dividendes, rembourser des dettes ou racheter des actions.",
+        "pourquoi": "Un bénéfice comptable peut être « arrangé » ; le cash, lui, ne ment pas. Une entreprise qui génère du cash chaque année est saine. "
+                    "Buffett s'intéresse surtout au cash que l'entreprise peut réellement distribuer.",
+        "lire": "On compte le nombre d'années où le FCF est positif et on vérifie qu'il est cohérent avec le bénéfice. Toutes les années positives et stables : bon.",
+        "sens": {"good": "Le cash tombe de façon régulière : bon signe.",
+                 "ok": "Il y a du cash, mais il est en retrait ou irrégulier.",
+                 "bad": "Les profits ne se transforment pas assez en liquidités : méfiance."},
+        "piege": "Une année de FCF très élevée peut venir d'une baisse ponctuelle des investissements. Une entreprise qui investit beaucoup pour grandir peut avoir un FCF faible sans être mauvaise.",
+        "termes": ["Free cash flow (FCF)", "Cash flow opérationnel", "Investissements (capex)", "Trésorerie"],
+    },
+    "concurrents": {
+        "quoi": "On compare le « P/E » de l'entreprise à celui de ses concurrents. Le P/E (ou PER) dit combien tu paies pour 1 € de bénéfice annuel : "
+                "un P/E de 10 = tu paies 10 ans de bénéfices actuels.",
+        "pourquoi": "Pour savoir si une action est chère, il faut un point de comparaison. Une entreprise moins chère que ses concurrents, à qualité équivalente, est plus intéressante.",
+        "lire": f"On compare au P/E médian des concurrents. Au moins {fnum((1 - PE_CHEAP) * 100, 0)} % sous la médiane (P/E ≤ {fnum(PE_CHEAP, 2)}× la médiane) : moins chère. "
+                f"Jusqu'à {fnum(PE_FAIR, 2)}× : au même niveau. Au-delà : plus chère.",
+        "sens": {"good": "Elle se paie moins cher que ses concurrents pour chaque euro de bénéfice.",
+                 "ok": "Son prix est dans la norme de son secteur.",
+                 "bad": "Elle est plus chère que ses concurrents : le marché en attend beaucoup."},
+        "piege": "Un P/E bas peut être trompeur si les profits sont exceptionnellement hauts (voir « En résumé »). Les concurrents sont détectés automatiquement : tu peux les saisir toi-même dans les réglages.",
+        "termes": ["P/E (PER)", "Médiane", "Concurrents (pairs)", "Résultat net par action (BPA)"],
+    },
+    "vraie_valeur": {
+        "quoi": "On estime ce que l'entreprise « vaut vraiment » en additionnant tout le cash qu'elle devrait gagner dans les 10 prochaines années et au-delà, "
+                "ramené à aujourd'hui. C'est la méthode « DCF » (flux de trésorerie actualisés).",
+        "pourquoi": "Un prix de Bourse change tous les jours selon l'humeur du marché. La valeur intrinsèque est une estimation de ce que l'entreprise vaut par ses résultats : "
+                    "c'est le prix « raisonnable » auquel comparer le cours.",
+        "lire": "L'application calcule plusieurs scénarios de croissance du cash (0 %, 3 %…). Le scénario de référence se règle dans les réglages. "
+                "Si le cours est nettement sous la valeur estimée : bon. À peu près égal : moyen. Au-dessus : faible.",
+        "sens": {"good": "Le cours est nettement sous la valeur estimée : l'action semble bradée par rapport à ses résultats futurs.",
+                 "ok": "Le cours est proche de la valeur estimée : ni bonne affaire, ni excès.",
+                 "bad": "Le cours dépasse la valeur estimée : tu paies plus cher que ce que l'entreprise devrait rapporter."},
+        "piege": "C'est une ESTIMATION qui repose sur des hypothèses : changer légèrement la croissance ou le coût du capital change beaucoup le résultat. Utilise-la comme un ordre de grandeur, jamais comme une vérité.",
+        "termes": ["DCF (flux de trésorerie actualisés)", "Valeur intrinsèque", "Actualisation", "Coût du capital", "Bêta", "Croissance à l'infini"],
+    },
+    "vraie_valeur_banque": {
+        "quoi": "Pour une banque ou une assurance, le DCF classique n'a pas de sens. L'application utilise deux méthodes simplifiées : "
+                "(1) ce que vaut la banque selon sa rentabilité (« P/B justifié »), (2) la valeur de ses dividendes futurs. Elle fait la moyenne des deux.",
+        "pourquoi": "Pour une banque, le cash est mélangé avec l'argent des clients : on ne peut pas le lire comme celui d'une usine. Mieux vaut regarder ses fonds propres, sa rentabilité et ses dividendes.",
+        "lire": "Même lecture que le DCF (cours sous la valeur estimée = bon), mais le résultat est toujours marqué « moins fiable ».",
+        "sens": {"good": "Le cours est sous la valeur estimée (à confirmer : calcul approximatif).",
+                 "ok": "Le cours est proche de la valeur estimée.",
+                 "bad": "Le cours est au-dessus de la valeur estimée."},
+        "piege": "Calcul approximatif : à prendre comme une indication de prix, pas comme un chiffre précis.",
+        "termes": ["Valeur comptable", "P/B (cours / valeur comptable)", "ROE", "Dividende"],
+    },
+    "marge": {
+        "quoi": "On ne vise pas la valeur estimée, mais un prix plus bas : on retire une marge de sécurité (30 % dans la vidéo). "
+                "Exemple : valeur estimée 86 € − 30 % = prix d'achat visé ≈ 60 €.",
+        "pourquoi": "Toute estimation peut être fausse. Acheter avec une marge, c'est se protéger : si on s'est trompé de 20 %, on n'a quand même pas perdu d'argent. "
+                    "C'est l'idée centrale de Buffett (et de son maître Benjamin Graham).",
+        "lire": "Cours sous le prix d'achat visé : bon. Jusqu'à 15 % au-dessus : moyen, on peut attendre. Plus haut : faible, mieux vaut patienter. "
+                "Pour une action cotée dans une autre devise, le prix d'achat est aussi converti en euros au taux officiel de la BCE.",
+        "sens": {"good": "Le cours est déjà en dessous du prix d'achat visé : la marge de sécurité est là.",
+                 "ok": "Le cours est un peu au-dessus du prix d'achat visé : la marge n'est pas encore là, mais on s'en approche.",
+                 "bad": "Le cours est nettement au-dessus du prix visé : patience, attendre une baisse."},
+        "piege": "Ce prix dépend de la valeur estimée, elle-même approximative. Ce n'est pas un ordre d'achat.",
+        "termes": ["Marge de sécurité", "Valeur intrinsèque", "Taux de change (BCE)"],
+    },
+    "resume": {
+        "quoi": "On vérifie si les bénéfices de la dernière année sont exceptionnellement hauts par rapport aux années précédentes, surtout dans un secteur « cyclique ».",
+        "pourquoi": "Un secteur cyclique (énergie, matières premières, automobile…) gagne beaucoup certaines années et peu d'autres. "
+                    "Au sommet du cycle, le P/E paraît bas et l'action « pas chère » alors que les profits vont probablement retomber. C'est un piège classique.",
+        "lire": "Pic de profits = résultat de la dernière année au plus haut de la période et au moins 1,3× la médiane des autres années. "
+                "Dans un secteur cyclique, c'est une alerte ; ailleurs, un simple point de vigilance.",
+        "sens": {"good": "Pas de pic de profits : le P/E actuel est plus fiable.",
+                 "ok": "Profits au plus haut, hors secteur cyclique : à vérifier que la hausse est durable.",
+                 "bad": "Profits au plus haut dans un secteur cyclique : l'action paraît moins chère qu'elle ne l'est vraiment."},
+        "piege": "Cette alerte n'a pas de note propre, mais elle peut abaisser l'avis global (« Bonne boîte à bon prix » devient « Attention »).",
+        "termes": ["Secteur cyclique", "Médiane", "Résultat net"],
+    },
+    "cours": {
+        "quoi": "Le graphique du cours sur 5 ans, avec la valeur estimée et le prix d'achat visé quand ils sont calculables.",
+        "pourquoi": "Pour voir d'un coup d'œil où se situe le prix actuel par rapport à son histoire et par rapport au prix raisonnable.",
+        "lire": "Ce point est un contexte : il n'est pas noté.",
+        "sens": {},
+        "piege": "Un cours qui a beaucoup monté ou baissé ne dit rien, à lui seul, sur la qualité de l'entreprise.",
+        "termes": ["Action", "Capitalisation boursière"],
+    },
+}
+
+GLOSSARY = {
+    "Action": "Une petite part de propriété d'une entreprise. Acheter une action, c'est devenir copropriétaire (minuscule) de l'entreprise.",
+    "Ticker": "Le « code court » d'une action en Bourse (ex. TTE.PA pour TotalEnergies à Paris, AAPL pour Apple). Le suffixe indique la place : .PA Paris, .L Londres.",
+    "ISIN": "Code international à 12 caractères qui identifie un titre de façon unique (ex. FR0000120271).",
+    "Capitalisation boursière": "Valeur totale de l'entreprise en Bourse : prix d'une action × nombre d'actions.",
+    "Chiffre d'affaires": "Total des ventes de l'entreprise sur la période, avant de payer les dépenses.",
+    "Résultat net": "Bénéfice final de l'entreprise, une fois tout payé (coûts, intérêts, impôts).",
+    "Marge nette": "Résultat net ÷ chiffre d'affaires. Combien il reste de bénéfice pour 100 € de ventes.",
+    "Résultat net par action (BPA)": "Le bénéfice divisé par le nombre d'actions : la part de bénéfice qui revient à chaque action.",
+    "Exercice": "Une année comptable de l'entreprise (souvent l'année civile).",
+    "Trimestre": "Période de 3 mois. Les entreprises cotées publient leurs résultats chaque trimestre.",
+    "Secteur": "Le domaine d'activité de l'entreprise (énergie, banque, santé, technologie…).",
+    "Secteur cyclique": "Secteur dont les profits montent et descendent avec la conjoncture économique (énergie, matières premières, automobile, construction…).",
+    "Dette": "Ce que l'entreprise doit à des banques ou des prêteurs et doit rembourser avec intérêts.",
+    "Fonds propres": "Ce qui appartient vraiment aux actionnaires : l'argent apporté + les bénéfices gardés. Ce que vaudrait l'entreprise si elle remboursait toutes ses dettes.",
+    "D/E (dette / fonds propres)": "Dette ÷ fonds propres. À 0,5, l'entreprise doit 50 € pour 100 € qui lui appartiennent. Plus c'est bas, plus elle est prudente.",
+    "Trésorerie": "L'argent disponible immédiatement sur les comptes de l'entreprise.",
+    "Cash flow opérationnel": "L'argent généré par l'activité courante de l'entreprise (avant les gros investissements).",
+    "Investissements (capex)": "Dépenses pour acheter ou renouveler des usines, machines, équipements. Elles réduisent le cash disponible.",
+    "Free cash flow (FCF)": "Cash flow opérationnel − investissements. L'argent réellement libre pour payer les actionnaires, rembourser des dettes ou se développer.",
+    "Dividende": "Part des bénéfices versée aux actionnaires, en argent, généralement une ou plusieurs fois par an.",
+    "Rendement du dividende": "Dividende annuel ÷ cours de l'action. Un rendement de 4 % = 4 € par an pour 100 € investis.",
+    "ROE": "Return On Equity = résultat net ÷ fonds propres. Mesure ce que rapporte chaque euro des actionnaires.",
+    "Banque / assurance": "Ces entreprises ont un bilan très particulier (dettes = argent des clients) : dette et cash ne se lisent pas comme pour une usine, d'où une méthode adaptée, moins fiable.",
+    "P/E (PER)": "Price / Earnings = cours ÷ bénéfice par action. Combien tu paies pour 1 € de bénéfice annuel. P/E 10 = 10 ans de bénéfices pour « rembourser » l'achat.",
+    "Médiane": "La valeur du milieu d'une liste classée. Moins sensible aux valeurs extrêmes qu'une moyenne.",
+    "Concurrents (pairs)": "Entreprises du même secteur, utilisées comme point de comparaison.",
+    "DCF (flux de trésorerie actualisés)": "Méthode qui estime la valeur d'une entreprise en additionnant tout le cash futur qu'elle devrait produire, ramené à aujourd'hui.",
+    "Actualisation": "Un euro reçu dans 10 ans vaut moins qu'un euro aujourd'hui. On réduit donc les flux futurs avec un taux (le coût du capital).",
+    "Coût du capital": "Le rendement minimum qu'exigent les investisseurs pour accepter le risque. Ici : 3 % + bêta × 5,5 %, borné entre 9 et 11 % (la vidéo utilise 9,62 %). Plus il est haut, plus la valeur estimée baisse.",
+    "Bêta": "Mesure à quel point une action bouge plus ou moins que le marché. 1 = comme le marché ; supérieur à 1 = plus nerveuse ; inférieur à 1 = plus stable.",
+    "Croissance à l'infini": "Hypothèse de croissance du cash après les 10 ans de prévision. Ici plafonnée à 2 % (proche de la croissance de l'économie).",
+    "Valeur intrinsèque": "Ce que l'entreprise vaut vraiment selon ses résultats, par opposition à son prix de Bourse du moment.",
+    "Marge de sécurité": "Rabais exigé par rapport à la valeur estimée avant d'acheter (30 % ici). C'est un coussin contre les erreurs d'estimation.",
+    "Valeur comptable": "Ce que valent les fonds propres d'une entreprise selon ses comptes, rapportée à une action.",
+    "P/B (cours / valeur comptable)": "Prix de l'action ÷ valeur comptable par action. Sous 1, l'action coûte moins que ce qu'indique le bilan ; très utilisé pour les banques.",
+    "Taux de change (BCE)": "Prix d'une devise en euros. L'application utilise le taux de référence publié chaque jour ouvré par la Banque centrale européenne pour convertir le prix d'achat visé en euros.",
+    "Devise de cotation / des comptes": "La devise du cours (ex. € à Paris) peut différer de celle des comptes (ex. TotalEnergies publie en dollars). L'application convertit pour tout comparer.",
+}
+
+
+def explain_status(key: str, status: str) -> str:
+    ex = EXPLAIN.get(key, {})
+    return ex.get("sens", {}).get(status, "")
+
+
+def explain_key(cr: Criterion, c: Company) -> str:
+    """Clé de fiche : la valorisation des banques a sa propre explication."""
+    return "vraie_valeur_banque" if cr.key == "vraie_valeur" and c.is_financial else cr.key
+
+
+def glossary_search(query: str = "") -> list[tuple[str, str]]:
+    q = _norm(query)
+    items = sorted(GLOSSARY.items(), key=lambda kv: _norm(kv[0]))
+    return [(t, d) for t, d in items if not q or q in _norm(t) or q in _norm(d)]
+
+
+def _norm(s: str) -> str:
+    import unicodedata
+    return "".join(ch for ch in unicodedata.normalize("NFD", (s or "").lower()) if unicodedata.category(ch) != "Mn")
+
+
+STATUS_HELP = ("✅ Bon · 🟠 Moyen · ❌ Faible : l'avis de l'application sur chaque point. "
+               "« Qualité » = solidité de l'entreprise (rentabilité, dette, dividende, cash). "
+               "« Attrait du prix » = le cours est-il intéressant (comparaison aux concurrents, valeur estimée, marge de sécurité).")
 
 
 # --------------------------------------------------------------------------------------
@@ -1066,7 +1457,60 @@ def _render_chart_unsafe(cr: Criterion, c: Company, p: Params):
                         config={"displayModeBar": False, "scrollZoom": False})
 
 
-def render_criterion(cr: Criterion, c: Company, p: Params):
+def render_explanation(cr: Criterion, c: Company, expanded: bool = False):
+    """Fiche « Comprendre ce point » : explications simples, lecture du résultat et mots à connaître."""
+    import streamlit as st
+
+    ex = EXPLAIN.get(explain_key(cr, c))
+    if not ex:
+        return
+    with st.expander("📘 Comprendre ce point", expanded=expanded):
+        st.markdown(f"**C'est quoi ?** {ex['quoi']}")
+        st.markdown(f"**Pourquoi c'est important ?** {ex['pourquoi']}")
+        st.markdown(f"**Comment lire le résultat ?** {ex['lire']}")
+        meaning = explain_status(cr.key, cr.status)
+        if meaning:
+            st.info(f"**Dans ton analyse ({STATUS_LABEL[cr.status]}) :** {meaning}", icon="👉")
+        st.markdown(f"**⚠️ À savoir :** {ex['piege']}")
+        terms = [t for t in ex["termes"] if t in GLOSSARY]
+        if terms:
+            st.markdown("**Mots à connaître**")
+            for t in terms:
+                st.markdown(f"- **{t}** : {GLOSSARY[t]}")
+
+
+def render_glossary():
+    import streamlit as st
+
+    with st.expander("📚 Lexique : tous les termes expliqués simplement"):
+        q = st.text_input("Chercher un mot", key="glossary_q", placeholder="ex. dividende, P/E, DCF…")
+        found = glossary_search(q)
+        if not found:
+            st.write("Aucun terme trouvé.")
+        for t, d in found:
+            st.markdown(f"**{t}** : {d}")
+
+
+def render_beginner_guide():
+    import streamlit as st
+
+    with st.expander("🎓 Comment lire cette analyse (guide débutant)", expanded=True):
+        st.markdown(
+            "L'application passe l'entreprise au crible en **7 étapes** (méthode « Buffett » de la vidéo) :\n\n"
+            "1. **L'actu** : l'entreprise gagne-t-elle de l'argent sur ses ventes ?\n"
+            "2. **L'éthique** : le secteur te convient-il ? (information, non noté)\n"
+            "3. **La solidité** : dette, dividende (ou ROE pour une banque).\n"
+            "4. **Le cash** : l'entreprise génère-t-elle de l'argent réel chaque année ?\n"
+            "5. **Les concurrents** : est-elle chère ou bon marché comparée aux autres ?\n"
+            "6. **La vraie valeur** : combien vaut-elle, selon ses résultats futurs ?\n"
+            "7. **La marge de sécurité** : à quel prix serait-ce une bonne affaire ?\n\n"
+            f"{STATUS_HELP}\n\n"
+            "Sous chaque étape, ouvre **📘 Comprendre ce point** pour une explication simple. "
+            "Les mots techniques sont dans le **📚 Lexique** en bas de page."
+        )
+
+
+def render_criterion(cr: Criterion, c: Company, p: Params, beginner: bool = False):
     import streamlit as st
 
     with st.container(border=True):
@@ -1081,6 +1525,7 @@ def render_criterion(cr: Criterion, c: Company, p: Params):
                 st.markdown(f"- {line}")
         with right:
             render_chart(cr, c, p)
+        render_explanation(cr, c, expanded=beginner)
 
 
 def render_synthesis(criteria: list[Criterion]):
@@ -1102,8 +1547,15 @@ def render_opinion(c: Company, op: Opinion):
                 help="Rentabilité, dette, dividende, cash.")
     m[1].metric("Attrait du prix", "n/d" if op.valuation is None else f"{fnum(op.valuation, 0)} / 100",
                 help="P/E vs concurrents, DCF, marge de sécurité.")
-    m[2].metric("Prix d'achat visé", fmoney(op.buy_price, c.currency) if op.buy_price else "n/d",
-                help="Valeur intrinsèque (scénario de référence) × (1 − marge de sécurité).")
+    if op.buy_price_eur is not None:
+        m[2].metric("Prix d'achat visé (en €)", fmoney(op.buy_price_eur, "EUR"),
+                    help="Valeur intrinsèque (scénario de référence) × (1 − marge de sécurité), converti en euros.")
+    else:
+        m[2].metric("Prix d'achat visé", fmoney(op.buy_price, c.currency) if op.buy_price else "n/d",
+                    help="Valeur intrinsèque (scénario de référence) × (1 − marge de sécurité).")
+    if op.buy_price_eur is not None:
+        st.caption(f"Soit {fmoney(op.buy_price, c.currency)} dans la devise de cotation · taux {op.rate_source} : "
+                   f"1 € = {fnum(op.eur_rate, 4)} {c.currency}")
     for w in op.warnings:
         st.warning(w, icon="⚠️")
 
@@ -1127,6 +1579,8 @@ def main():
 
     with st.sidebar:
         st.header("Réglages")
+        beginner = st.toggle("🎓 Mode débutant", value=False,
+                             help="Ouvre automatiquement les explications de chaque point et affiche un guide de lecture.")
         years = st.slider("Années d'historique", 3, 5, 5, help="Yahoo fournit souvent 4 exercices annuels seulement.")
         mos = st.slider("Marge de sécurité", 0, 50, 30, 5, format="%d %%", help="Buffett : 30 % dans la vidéo.") / 100
         growth = st.select_slider("Croissance du cash (scénario de référence)", options=[0, 1, 2, 3, 4, 5, 6], value=3, format_func=lambda x: f"{x} %/an") / 100
@@ -1135,6 +1589,8 @@ def main():
         auto_rate = st.checkbox("Coût du capital automatique", value=True,
                                 help="Taux sans risque 3 % + bêta × 5,5 %, borné entre 9 et 11 %. La vidéo utilise 9,62 %.")
         rate = None if auto_rate else st.slider("Coût du capital", 5.0, 15.0, 9.6, 0.1, format="%.1f %%") / 100
+        force_fin = st.checkbox("Traiter comme banque / assurance", value=False,
+                                help="À cocher si le secteur n'a pas pu être détecté (message d'avertissement) et que la société est une banque ou un assureur.")
         peers_txt = st.text_input("Concurrents (optionnel)", placeholder="SHEL.L, XOM, BP.L",
                                   help="Tickers séparés par des virgules. Vide = détection automatique.")
 
@@ -1148,8 +1604,15 @@ def main():
     query = st.session_state.get("query")
     if not query:
         st.info("Saisis un ticker (ex. **TTE.PA** pour TotalEnergies, **MC.PA**, **AAPL**) ou un ISIN (ex. **FR0000120271**).")
+        render_glossary()
         return
 
+    if go_ and st.session_state.get("degraded"):
+        load_company.clear()        # nouvelle tentative : ne pas réutiliser une réponse incomplète
+    if go_ and st.session_state.get("no_peers"):
+        load_peers.clear()
+    if go_ or "ecb" not in st.session_state:
+        st.session_state["ecb"] = fetch_ecb_rates()      # taux officiels BCE, rechargés à chaque lancement d'analyse
     p = Params(years=years, margin_of_safety=mos, discount_rate=rate, growth_ref=growth,
                fcf_base={"Moyenne 3 ans": "avg3", "Dernière année": "last", "Moyenne 5 ans": "avg5"}[base_label],
                peers_manual=[s for s in re.split(r"[,\s;]+", peers_txt) if s])
@@ -1157,6 +1620,8 @@ def main():
         with st.spinner("Récupération des données…"):
             c = load_company(query, years)
             peers, origin = load_peers(c.symbol, c.name, c.industry_key, tuple(p.peers_manual))
+            st.session_state["degraded"] = c.degraded
+            st.session_state["no_peers"] = not peers
     except Exception as e:  # noqa: BLE001
         msg = str(e)
         if any(k in msg.lower() for k in ("too many requests", "rate limit", "ratelimit", "429")):
@@ -1165,10 +1630,16 @@ def main():
         st.error(msg)
         return
 
-    criteria, val, op = analyze(c, p, peers, origin)
+    if force_fin:
+        c = replace(c, force_financial=True)
+    c, eur = apply_official_rates(c, st.session_state.get("ecb"))
+    criteria, val, op = analyze(c, p, peers, origin, eur)
     st.subheader(f"{c.name} · {c.symbol}")
-    st.caption(f"{c.sector or 'secteur n/d'} — {c.industry or 'industrie n/d'} · cours {fmoney(c.price, c.currency)} · "
+    price_eur = f" (≈ {fmoney(c.price / eur['rate'], 'EUR')})" if eur and c.price else ""
+    st.caption(f"{c.sector or 'secteur n/d'} — {c.industry or 'industrie n/d'} · cours {fmoney(c.price, c.currency)}{price_eur} · "
                f"capitalisation {fbig(c.market_cap, c.currency)}")
+    if beginner:
+        render_beginner_guide()
     render_opinion(c, op)
 
     st.markdown("### Synthèse")
@@ -1176,13 +1647,14 @@ def main():
 
     st.markdown("### Détail des critères")
     for cr in criteria:
-        render_criterion(cr, c, p)
+        render_criterion(cr, c, p, beginner)
         if cr.key == "actu" and c.news:
             with st.expander("Dernières actualités"):
                 for n in c.news:
                     st.markdown(f"- [{n['title']}]({n['url']}) — {n['source']} {n['date']}" if n.get("url") else f"- {n['title']}")
         if cr.key == "concurrents" and cr.data.get("origin"):
             st.caption(f"Concurrents ({cr.data['origin']}) : " + ", ".join(f"{x.name} ({fnum(x.pe)})" for x in cr.data["peers"]))
+    render_glossary()
     st.caption("Méthode inspirée d'une vidéo pédagogique ; seuils et formules visibles dans le code. "
                "Ce n'est pas un conseil en investissement : fais tes propres recherches.")
 
