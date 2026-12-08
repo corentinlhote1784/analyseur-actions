@@ -85,6 +85,7 @@ class Peer:
     symbol: str
     name: str
     pe: float | None
+    approx: bool = False            # P/E estimé par nos soins (fiche Yahoo indisponible)
 
 
 @dataclass
@@ -608,39 +609,157 @@ def fetch_company(query: str, years: int = 5) -> Company:
     )
 
 
-def fetch_peers(symbol: str, name: str, industry_key: str, manual: tuple = (), max_peers: int = 6) -> tuple[list[Peer], str]:
-    """Concurrents : saisie manuelle, sinon plus grosses sociétés de la même industrie Yahoo."""
+# Listes de secours (grandes sociétés connues) quand Yahoo ne fournit pas la liste des concurrents.
+# Clé = industrie Yahoo (slug) ; les tickers inexistants ou sans P/E sont simplement ignorés.
+PEER_LISTS = {
+    "oil-gas-integrated": "XOM CVX SHEL.L BP.L ENI.MI EQNR.OL REP.MC TTE.PA",
+    "oil-gas-e-p": "COP EOG OXY DVN FANG APA",
+    "oil-gas-refining-marketing": "VLO MPC PSX",
+    "banks-diversified": "JPM BAC C WFC HSBA.L BNP.PA GLE.PA ACA.PA SAN.MC BBVA.MC INGA.AS UCG.MI DBK.DE",
+    "banks-regional": "USB PNC TFC FITB KEY RF HBAN",
+    "insurance-diversified": "CS.PA ALV.DE ZURN.SW G.MI BRK-B AIG",
+    "insurance-life": "MET PRU AFL CS.PA G.MI",
+    "insurance-property-casualty": "CB TRV ALL PGR MUV2.DE",
+    "asset-management": "BLK BX KKR BAM",
+    "luxury-goods": "MC.PA RMS.PA KER.PA CFR.SW",
+    "apparel-manufacturing": "NKE ADS.DE PUM.DE RMS.PA MC.PA",
+    "consumer-electronics": "AAPL SONY 005930.KS",
+    "software-infrastructure": "MSFT ORCL ADBE CRM NOW PANW",
+    "software-application": "SAP.DE ADBE CRM INTU DSY.PA WDAY",
+    "semiconductors": "NVDA TSM AVGO AMD ASML.AS INTC QCOM",
+    "internet-content-information": "GOOGL META",
+    "internet-retail": "AMZN BABA EBAY ETSY",
+    "auto-manufacturers": "TM TSLA F GM STLA RNO.PA VOW3.DE BMW.DE MBG.DE",
+    "drug-manufacturers-general": "LLY JNJ MRK PFE ABBV AZN.L NVS SAN.PA GSK.L",
+    "biotechnology": "AMGN GILD VRTX REGN",
+    "medical-devices": "MDT SYK BSX ABT",
+    "utilities-regulated-electric": "NEE DUK SO IBE.MC ENEL.MI ENGI.PA",
+    "utilities-diversified": "ENGI.PA VIE.PA SRE",
+    "telecom-services": "VZ T TMUS ORA.PA DTE.DE TEF.MC VOD.L",
+    "grocery-stores": "WMT COST KR CA.PA AD.AS TSCO.L",
+    "discount-stores": "WMT COST TGT DG",
+    "aerospace-defense": "RTX LMT BA GD AIR.PA SAF.PA HO.PA BA.L",
+    "beverages-non-alcoholic": "KO PEP KDP",
+    "beverages-wineries-distilleries": "RI.PA DGE.L BF-B STZ",
+    "beverages-brewers": "BUD ABI.BR HEIA.AS",
+    "specialty-chemicals": "LIN APD SHW ECL AI.PA SY1.DE",
+    "building-materials": "SGO.PA HOLN.SW CRH HEI.DE",
+    "engineering-construction": "DG.PA ACS.MC FER.MC",
+    "packaged-foods": "NESN.SW MDLZ GIS BN.PA K",
+    "household-personal-products": "PG OR.PA ULVR.L CL KMB",
+    "restaurants": "MCD SBUX CMG YUM",
+    "railroads": "UNP CSX NSC",
+    "airlines": "DAL UAL LUV AF.PA LHA.DE",
+    "steel": "NUE STLD MT.AS",
+    "gold": "NEM GOLD AEM",
+    "reit-diversified": "WPC VICI",
+    "specialty-retail": "HD LOW TJX",
+}
+SECTOR_PEER_LISTS = {
+    "Energy": PEER_LISTS["oil-gas-integrated"],
+    "Financial Services": PEER_LISTS["banks-diversified"],
+    "Technology": "AAPL MSFT NVDA SAP.DE ASML.AS ORCL",
+    "Healthcare": PEER_LISTS["drug-manufacturers-general"],
+    "Consumer Defensive": "PG KO PEP NESN.SW BN.PA OR.PA",
+    "Consumer Cyclical": "AMZN TSLA MC.PA HD MCD NKE",
+    "Industrials": "CAT HON GE SU.PA SIE.DE AIR.PA",
+    "Utilities": PEER_LISTS["utilities-regulated-electric"],
+    "Communication Services": "GOOGL META NFLX DIS VZ ORA.PA",
+    "Basic Materials": "LIN BHP RIO.L AI.PA SGO.PA",
+    "Real Estate": "PLD AMT EQIX O",
+}
+
+
+def _estimate_pe(t) -> float | None:
+    """P/E de secours quand la fiche Yahoo est refusée : cours (fast_info) ÷ bénéfice par action du dernier exercice.
+    Approximatif si la devise des comptes diffère de celle du cours."""
+    px = _fast(t, "lastPrice")
+    cur = _fast(t, "currency")
+    if not _isnum(px) or px <= 0:
+        return None
+    if cur in SUBUNIT:
+        px = px / SUBUNIT[cur][1]
+    try:
+        inc = t.get_income_stmt(freq="yearly")
+    except Exception:
+        return None
+    eps = _pick(inc, "DilutedEPS", "BasicEPS")
+    if eps is None:
+        return None
+    eps = eps.dropna()
+    if eps.empty:
+        return None
+    last = float(eps.sort_index().iloc[-1])
+    return float(px) / last if last > 0 else None
+
+
+def fetch_peers(symbol: str, name: str, industry_key: str, manual: tuple = (), max_peers: int = 6,
+                sector: str = "") -> tuple[list[Peer], str]:
+    """Concurrents : saisie manuelle, sinon industrie Yahoo, sinon liste intégrée (industrie puis secteur).
+    Le P/E vient de la fiche Yahoo, sinon il est estimé (cours ÷ bénéfice par action)."""
     import yfinance as yf
 
-    syms = [s.strip().upper() for s in manual if s and s.strip()]
-    origin = "manuelle"
-    if not syms and industry_key:
-        try:
-            top = yf.Industry(industry_key).top_companies
-            syms = [s for s in top.index.tolist() if s != symbol][: max_peers + 3]
-            origin = f"auto (industrie Yahoo « {industry_key} »)"
-        except Exception:
-            syms = []
-    if not syms:
+    syms = [x.strip().upper() for x in manual if x and x.strip()]
+    sources: list[tuple[str, list[str]]] = []
+    if syms:
+        sources.append(("manuelle", syms))
+    else:
+        if industry_key:
+            try:
+                top = yf.Industry(industry_key).top_companies
+                found = [x for x in top.index.tolist() if x != symbol][: max_peers + 3] if top is not None else []
+                if found:
+                    sources.append((f"auto (industrie Yahoo « {industry_key} »)", found))
+            except Exception:
+                pass
+            if industry_key in PEER_LISTS:
+                sources.append((f"liste intégrée (industrie « {industry_key} »)", PEER_LISTS[industry_key].split()))
+        if sector in SECTOR_PEER_LISTS:
+            sources.append((f"liste intégrée (secteur « {sector} »)", SECTOR_PEER_LISTS[sector].split()))
+    if not sources:
         return [], "aucune"
 
-    def one(s: str):
+    def one(sym: str):
         try:
-            inf = yf.Ticker(s).get_info() or {}
-            nm = inf.get("longName") or inf.get("shortName") or s
-            if nm == name:      # même société cotée sur une autre place
+            t = yf.Ticker(sym)
+            try:
+                inf = t.get_info() or {}
+            except Exception:
+                inf = {}
+            if len(inf) < 5:
+                inf = {}
+            nm = inf.get("longName") or inf.get("shortName") or sym
+            if nm == name or sym == symbol:      # même société (autre place de cotation)
                 return None
             pe = inf.get("trailingPE")
             if not _isnum(pe):
                 eps, px = inf.get("trailingEps"), inf.get("currentPrice") or inf.get("regularMarketPrice")
                 pe = px / eps if _isnum(eps) and eps > 0 and _isnum(px) else None
-            return Peer(s, nm, float(pe) if _isnum(pe) else None)
+            approx = False
+            if not _isnum(pe):
+                pe, approx = _estimate_pe(t), True
+            return Peer(sym, nm, float(pe) if _isnum(pe) and 0 < pe < 200 else None, approx and _isnum(pe))
         except Exception:
             return None
 
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        peers = [p for p in ex.map(one, syms) if p]
-    return peers[:max_peers], origin
+    peers: list[Peer] = []
+    used: list[str] = []
+    seen = {symbol}
+    for origin_i, group in sources:
+        group = [x for x in group if x not in seen][: max_peers + 3]
+        seen.update(group)
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            got = [p for p in ex.map(one, group) if p]
+        peers += got
+        used.append(origin_i)
+        if len([p for p in peers if p.pe]) >= 3 or syms:
+            break
+    ok = [p for p in peers if p.pe]
+    peers = ok[:max_peers] if ok else peers[:max_peers]
+    origin = " + ".join(used)
+    if any(p.approx for p in peers):
+        origin += " ; P/E estimé (~) pour certains"
+    return peers, origin
 
 
 # --------------------------------------------------------------------------------------
@@ -973,8 +1092,14 @@ def crit_peers(c: Company, p: Params, peers: list[Peer], origin: str = "") -> Cr
         status = "good" if ratio <= PE_CHEAP else "ok" if ratio <= PE_FAIR else "bad"
         word = {"good": "moins chère", "ok": "au même niveau", "bad": "plus chère"}[status]
         parts.append(f"Médiane des concurrents : {fnum(med)} → la société est {word} que ses pairs ({fnum((ratio - 1) * 100, 0)} %).")
+    elif not peers:
+        parts.append("Aucun concurrent n'a pu être récupéré (Yahoo Finance bloque parfois ces requêtes, surtout depuis un serveur en ligne). "
+                     "Clique de nouveau sur Analyser dans une minute, ou saisis 2 à 5 tickers dans « Concurrents » (barre latérale), ex. SHEL.L, XOM, BP.L.")
     else:
-        parts.append("Moins de 2 concurrents avec un P/E exploitable : comparaison impossible (saisis des tickers dans la barre latérale).")
+        parts.append(f"{len(peers)} concurrent(s) trouvé(s) mais moins de 2 avec un P/E exploitable : comparaison impossible. "
+                     "Saisis des tickers dans « Concurrents » (barre latérale) ou réessaie dans une minute.")
+    if any(x.approx for x in valid):
+        parts.append("Les P/E marqués « ~ » sont estimés (cours ÷ bénéfice par action du dernier exercice) car Yahoo n'a pas fourni la fiche détaillée.")
     if len(hist) >= 2:
         h = float(hist.mean())
         parts.append(f"Son propre P/E moyen sur la période : {fnum(h)}.")
@@ -1640,8 +1765,8 @@ def main():
         return fetch_company(query, years)
 
     @st.cache_data(ttl=3600, show_spinner=False)
-    def load_peers(symbol: str, name: str, industry_key: str, manual: tuple):
-        return fetch_peers(symbol, name, industry_key, manual)
+    def load_peers(symbol: str, name: str, industry_key: str, manual: tuple, sector: str = ""):
+        return fetch_peers(symbol, name, industry_key, manual, sector=sector)
 
     st.title("📈 Analyseur d'actions")
     st.caption("Méthode Buffett : nom d'entreprise, ticker ou ISIN → analyse sur plusieurs années, un avis par critère et un avis global. "
@@ -1710,9 +1835,9 @@ def main():
     try:
         with st.spinner("Récupération des données…"):
             c = load_company(query, years)
-            peers, origin = load_peers(c.symbol, c.name, c.industry_key, tuple(p.peers_manual))
+            peers, origin = load_peers(c.symbol, c.name, c.industry_key, tuple(p.peers_manual), c.sector)
             st.session_state["degraded"] = c.degraded
-            st.session_state["no_peers"] = not peers
+            st.session_state["no_peers"] = sum(1 for x in peers if x.pe) < 2
     except Exception as e:  # noqa: BLE001
         msg = str(e)
         if any(k in msg.lower() for k in ("too many requests", "rate limit", "ratelimit", "429")):
@@ -1744,7 +1869,7 @@ def main():
                 for n in c.news:
                     st.markdown(f"- [{n['title']}]({n['url']}) — {n['source']} {n['date']}" if n.get("url") else f"- {n['title']}")
         if cr.key == "concurrents" and cr.data.get("origin"):
-            st.caption(f"Concurrents ({cr.data['origin']}) : " + ", ".join(f"{x.name} ({fnum(x.pe)})" for x in cr.data["peers"]))
+            st.caption(f"Concurrents ({cr.data['origin']}) : " + ", ".join(f"{x.name} ({'~' if x.approx else ''}{fnum(x.pe)})" for x in cr.data["peers"]))
     render_glossary()
     st.caption("Méthode inspirée d'une vidéo pédagogique ; seuils et formules visibles dans le code. "
                "Ce n'est pas un conseil en investissement : fais tes propres recherches.")
