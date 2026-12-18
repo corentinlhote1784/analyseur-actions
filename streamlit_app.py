@@ -1381,6 +1381,64 @@ def compute_levels(c: Company, p: Params, val: dict, criteria: list[Criterion], 
             "buy_price": val.get("buy_price") if val.get("ok") else None, "ref": val.get("ref") if val.get("ok") else None}
 
 
+CONFLUENCE_TOL = 0.08      # résistance forte à moins de 8 % de la valeur estimée = les deux méthodes concordent
+
+
+def best_sale_price(lv: dict, c: Company, eur: dict | None = None, buy_price: float | None = None) -> dict:
+    """Le « meilleur » prix de vente estimé, en croisant la valeur estimée (fondamental) et les résistances (technique).
+    Règle : 1) valeur estimée au-dessus du cours + résistance forte proche (±8 %) → on vise cette résistance (concordance) ;
+    2) valeur estimée seule → on vise la valeur estimée, avec un palier prudent à la première résistance forte rencontrée ;
+    3) pas de valeur estimée → première résistance forte ; 4) cours déjà au-dessus de la valeur estimée → pas de cible fondamentale."""
+    if not lv or not lv.get("ok"):
+        return {"ok": False, "reason": lv.get("reason", "Niveaux indisponibles.") if lv else "Niveaux indisponibles."}
+    price = lv["price"]
+    strong = [z for z in lv["resistances"] if z["score"] >= 2]
+    ref = lv.get("ref")
+    target = prudent = ambitious = None
+    mode, why = "", ""
+    if ref and ref > price * 1.005:
+        near = [z for z in strong if abs(z["price"] / ref - 1) <= CONFLUENCE_TOL]
+        in_the_way = [z for z in strong if price * 1.005 < z["price"] < ref * (1 - CONFLUENCE_TOL)]
+        if near:
+            z = min(near, key=lambda z: abs(z["price"] / ref - 1))
+            target, mode = z["price"], "concordance"
+            why = (f"La valeur estimée ({fmoney(ref, c.currency, 0)}) et une résistance {_strength(z['score'])} "
+                   f"({' + '.join(z['labels'])}) se trouvent au même endroit : c'est le prix de vente le mieux étayé.")
+        else:
+            target, mode = ref, "fondamental"
+            why = f"Valeur estimée par l'analyse ({fmoney(ref, c.currency, 0)}) : au-delà, tu paies plus que ce que l'entreprise devrait rapporter."
+        prudent = in_the_way[0]["price"] if in_the_way else None
+        if prudent:
+            why += f" Une résistance {_strength(in_the_way[0]['score'])} à {fmoney(prudent, c.currency, 0)} peut freiner la hausse avant : vendre par paliers est plus prudent."
+        ambitious = ref * (1 + SELL_PREMIUM)
+        if ambitious <= target * 1.005:
+            ambitious = None
+    elif strong or lv.get("projections"):
+        z = strong[0] if strong else lv["projections"][0]
+        target = z["price"]
+        mode = "technique"
+        if ref:
+            why = ("Le cours dépasse déjà la valeur estimée : plus de cible « fondamentale ». Le seul repère au-dessus est technique "
+                   f"({' + '.join(z['labels'])}) — à considérer comme une sortie prudente, pas comme un objectif.")
+        else:
+            why = f"Valeur estimée indisponible : on se base uniquement sur la première résistance ({' + '.join(z['labels'])})."
+    else:
+        return {"ok": False, "reason": ("Le cours dépasse déjà la valeur estimée et aucune résistance n'est détectée au-dessus : "
+                                        "aucun prix de vente à viser, la prudence s'impose.") if ref else "Aucun repère de vente exploitable."}
+    if prudent and prudent >= target:
+        prudent = None
+    res = {"ok": True, "price": target, "mode": mode, "why": why, "prudent": prudent, "ambitious": ambitious,
+           "gain_pct": (target / price - 1) * 100, "gain_per_1000": 1000 * (target / price - 1), "current": price, "currency": c.currency}
+    res["eur"] = target / eur["rate"] if eur and eur.get("rate") and c.currency != "EUR" else None
+    if prudent:
+        res["prudent_pct"] = (prudent / price - 1) * 100
+    if ambitious:
+        res["ambitious_pct"] = (ambitious / price - 1) * 100
+    if buy_price:
+        res["vs_buy_pct"] = (target / buy_price - 1) * 100
+    return res
+
+
 # --------------------------------------------------------------------------------------
 # Avis global
 # --------------------------------------------------------------------------------------
@@ -1994,24 +2052,62 @@ def render_synthesis(criteria: list[Criterion]):
 LEVEL_BANNER = {"good": "success", "ok": "warning", "bad": "error", "na": "info"}
 
 
-def render_opinion(c: Company, op: Opinion):
+def render_best_sale(best: dict | None, c: Company):
+    """Encadré « meilleur prix de vente estimé » sous les indicateurs du haut de page."""
+    import streamlit as st
+
+    if not best:
+        return
+    if not best.get("ok"):
+        st.caption(f"🎯 Prix de vente : {best.get('reason', 'indisponible')}")
+        return
+    cur = best["currency"]
+    sign = lambda v: f"{'+' if v >= 0 else ''}{fnum(v, 1)} %"
+    eur_txt = f" (≈ {fmoney(best['eur'], 'EUR')})" if best.get("eur") else ""
+    lines = [f"🎯 **Meilleur prix de vente estimé : {fmoney(best['price'], cur)}{eur_txt}** — plus-value potentielle **{sign(best['gain_pct'])}** "
+             f"par rapport au cours actuel ({fmoney(best['current'], cur)}), soit **{'+' if best['gain_per_1000'] >= 0 else ''}{fnum(best['gain_per_1000'], 0)} € "
+             f"pour 1 000 € investis** (hors frais, impôts et dividendes)."]
+    if best.get("vs_buy_pct") is not None:
+        lines.append(f"Si tu achètes au prix d'achat visé, la plus-value serait de **{sign(best['vs_buy_pct'])}**.")
+    steps = []
+    if best.get("prudent"):
+        steps.append(f"palier prudent {fmoney(best['prudent'], cur, 0)} ({sign(best['prudent_pct'])})")
+    steps.append(f"cible {fmoney(best['price'], cur, 0)} ({sign(best['gain_pct'])})")
+    if best.get("ambitious"):
+        steps.append(f"scénario ambitieux {fmoney(best['ambitious'], cur, 0)} ({sign(best['ambitious_pct'])})")
+    lines.append("Paliers de vente possibles : " + " → ".join(steps) + ".")
+    lines.append(best["why"])
+    lines.append("_Estimation issue de l'analyse (valeur estimée, résistances, supports), pas une prévision ni un conseil de vente ; "
+                 "détails dans la section « Prix de vente & résistances »._")
+    (st.success if best["mode"] == "concordance" else st.info)("\n\n".join(lines))
+
+
+def render_opinion(c: Company, op: Opinion, best: dict | None = None):
     import streamlit as st
 
     getattr(st, LEVEL_BANNER[op.level])(f"**{op.title}** — {op.text}", icon={"good": "✅", "ok": "🟠", "bad": "❌", "na": "ℹ️"}[op.level])
-    m = st.columns(3)
+    m = st.columns(4)
     m[0].metric("Qualité de l'entreprise", "n/d" if op.quality is None else f"{fnum(op.quality, 0)} / 100",
                 help="Rentabilité, dette, dividende, cash.")
     m[1].metric("Attrait du prix", "n/d" if op.valuation is None else f"{fnum(op.valuation, 0)} / 100",
                 help="P/E vs concurrents, DCF, marge de sécurité.")
     if op.buy_price_eur is not None:
-        m[2].metric("Prix d'achat visé (en €)", fmoney(op.buy_price_eur, "EUR"),
+        m[2].metric("Prix d'achat visé (€)", fmoney(op.buy_price_eur, "EUR"),
                     help="Valeur intrinsèque (scénario de référence) × (1 − marge de sécurité), converti en euros.")
     else:
         m[2].metric("Prix d'achat visé", fmoney(op.buy_price, c.currency) if op.buy_price else "n/d",
                     help="Valeur intrinsèque (scénario de référence) × (1 − marge de sécurité).")
+    if best and best.get("ok"):
+        m[3].metric("Prix de vente visé" + (" (€)" if best.get("eur") else ""),
+                    fmoney(best["eur"], "EUR") if best.get("eur") else fmoney(best["price"], best["currency"]),
+                    delta=f"{'+' if best['gain_pct'] >= 0 else ''}{fnum(best['gain_pct'], 1)} % vs cours actuel",
+                    help="Croise la valeur estimée et les résistances du cours. Plus-value potentielle par rapport au cours actuel.")
+    else:
+        m[3].metric("Prix de vente visé", "n/d", help=(best or {}).get("reason", "Historique de cours insuffisant."))
     if op.buy_price_eur is not None:
         st.caption(f"Soit {fmoney(op.buy_price, c.currency)} dans la devise de cotation · taux {op.rate_source} : "
                    f"1 € = {fnum(op.eur_rate, 4)} {c.currency}")
+    render_best_sale(best, c)
     for w in op.warnings:
         st.warning(w, icon="⚠️")
 
@@ -2117,7 +2213,13 @@ def main():
                f"capitalisation {fbig(c.market_cap, c.currency)}")
     if beginner:
         render_beginner_guide()
-    render_opinion(c, op)
+    try:
+        levels = compute_levels(c, p, val, criteria, eur)
+        best = best_sale_price(levels, c, eur, op.buy_price)
+    except Exception as e:  # noqa: BLE001 — ces compléments ne doivent jamais empêcher l'analyse principale
+        levels = {"ok": False, "reason": f"Niveaux indisponibles ({type(e).__name__})."}
+        best = {"ok": False, "reason": levels["reason"]}
+    render_opinion(c, op, best)
 
     st.markdown("### Synthèse")
     render_synthesis(criteria)
@@ -2131,10 +2233,6 @@ def main():
                     st.markdown(f"- [{n['title']}]({n['url']}) — {n['source']} {n['date']}" if n.get("url") else f"- {n['title']}")
         if cr.key == "concurrents" and cr.data.get("origin"):
             st.caption(f"Concurrents ({cr.data['origin']}) : " + ", ".join(f"{x.name} ({'~' if x.approx else ''}{fnum(x.pe)})" for x in cr.data["peers"]))
-    try:
-        levels = compute_levels(c, p, val, criteria, eur)
-    except Exception as e:  # noqa: BLE001 — cette section ne doit jamais empêcher l'analyse principale
-        levels = {"ok": False, "reason": f"Niveaux indisponibles ({type(e).__name__})."}
     render_levels(levels, c, p, beginner)
     render_glossary()
     st.caption("Méthode inspirée d'une vidéo pédagogique ; seuils et formules visibles dans le code. "
