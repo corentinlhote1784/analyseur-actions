@@ -1219,6 +1219,169 @@ def crit_price(c: Company, p: Params) -> Criterion:
 
 
 # --------------------------------------------------------------------------------------
+# Prix de vente et niveaux de résistance / support (analyse technique simple)
+# --------------------------------------------------------------------------------------
+LEVEL_TOL = 0.025          # niveaux à moins de 2,5 % l'un de l'autre = une même zone
+PIVOT_WEEKS = 6            # un sommet / creux = extrême sur ±6 semaines
+SELL_PREMIUM = 0.15        # « zone de survalorisation » : valeur estimée + 15 %
+FIB_RATIOS = (0.382, 0.5, 0.618)
+
+
+def find_pivots(px: pd.Series, weeks: int = PIVOT_WEEKS) -> tuple[list[tuple], list[tuple]]:
+    """Sommets et creux de cours hebdomadaires : (date, prix). Les `weeks` dernières semaines ne comptent pas (pas assez de recul)."""
+    w = px.resample("W-FRI").last().dropna()
+    if len(w) < 2 * weeks + 1:
+        return [], []
+    win = 2 * weeks + 1
+    hi = w.where(w == w.rolling(win, center=True, min_periods=win).max())
+    lo = w.where(w == w.rolling(win, center=True, min_periods=win).min())
+    return [(d, float(v)) for d, v in hi.dropna().items()], [(d, float(v)) for d, v in lo.dropna().items()]
+
+
+def _cluster(points: list[dict], tol: float = LEVEL_TOL) -> list[dict]:
+    """Regroupe les repères proches (en %) en zones ; le score additionne leurs poids, les libellés se cumulent (confluence)."""
+    zones: list[dict] = []
+    for pt in sorted(points, key=lambda x: x["price"]):
+        z = zones[-1] if zones else None
+        if z and pt["price"] <= z["mean"] * (1 + tol):
+            z["items"].append(pt)
+            z["mean"] = float(np.mean([i["price"] for i in z["items"]]))
+        else:
+            zones.append({"mean": pt["price"], "items": [pt]})
+    out = []
+    for z in zones:
+        labels = []
+        for i in z["items"]:
+            if i["label"] not in labels:
+                labels.append(i["label"])
+        pivots = [i for i in z["items"] if i["label"].startswith(("sommet", "creux"))]
+        if len(pivots) >= 2:
+            labels = [l for l in labels if not l.startswith(("sommet", "creux"))]
+            labels.insert(0, f"{'sommet' if pivots[0]['label'].startswith('sommet') else 'creux'} touché {len(pivots)} fois")
+        out.append({"price": z["mean"], "score": float(sum(i["weight"] for i in z["items"])), "labels": labels,
+                    "last": max((i["date"] for i in z["items"] if i.get("date") is not None), default=None)})
+    return out
+
+
+def _strength(score: float) -> str:
+    return "forte" if score >= 4 else "moyenne" if score >= 2 else "faible"
+
+
+def compute_levels(c: Company, p: Params, val: dict, criteria: list[Criterion], eur: dict | None = None) -> dict:
+    """Niveaux de prix autour du cours (résistances au-dessus, supports en dessous) et repères de prix de vente.
+    Rien de ceci n'est noté : c'est une aide à la décision, pas une prévision."""
+    px = c.prices.dropna() if c.prices is not None else pd.Series(dtype=float)
+    if len(px) < 120 or not c.price:
+        return {"ok": False, "reason": "Historique de cours insuffisant pour repérer des niveaux (il faut au moins 6 mois)."}
+    price = float(c.price)
+    last_date = px.index[-1]
+    year = px[px.index > last_date - pd.Timedelta(days=365)]
+    hi52, lo52 = float(year.max()), float(year.min())
+    hi_all, lo_all = float(px.max()), float(px.min())
+    ma50 = float(px.tail(50).mean()) if len(px) >= 50 else None
+    ma200 = float(px.tail(200).mean()) if len(px) >= 200 else None
+
+    pts: list[dict] = []
+    highs, lows = find_pivots(px)
+    pts += [{"price": v, "weight": 1.0, "label": "sommet passé", "date": d} for d, v in highs]
+    pts += [{"price": v, "weight": 1.0, "label": "creux passé", "date": d} for d, v in lows]
+    pts.append({"price": hi52, "weight": 2.0, "label": "plus haut 52 sem.", "date": year.idxmax()})
+    pts.append({"price": lo52, "weight": 2.0, "label": "plus bas 52 sem.", "date": year.idxmin()})
+    if hi_all > hi52 * 1.01:
+        pts.append({"price": hi_all, "weight": 2.0, "label": f"plus haut sur {max(1, round((last_date - px.index[0]).days / 365))} ans", "date": px.idxmax()})
+    if lo_all < lo52 * 0.99:
+        pts.append({"price": lo_all, "weight": 2.0, "label": f"plus bas sur {max(1, round((last_date - px.index[0]).days / 365))} ans", "date": px.idxmin()})
+    if ma50:
+        pts.append({"price": ma50, "weight": 1.0, "label": "moyenne 50 j", "date": None})
+    if ma200:
+        pts.append({"price": ma200, "weight": 1.5, "label": "moyenne 200 j", "date": None})
+    if hi52 > lo52 * 1.1:
+        for r in FIB_RATIOS:
+            pts.append({"price": hi52 - r * (hi52 - lo52), "weight": 1.0, "label": f"Fibonacci {fnum(r * 100, 1)} %", "date": None})
+
+    zones = _cluster(pts)
+    res, sup = [], []
+    for z in zones:
+        gap = z["price"] / price - 1
+        if gap > 0.01:
+            res.append({**z, "pct": gap * 100})
+        elif gap < -0.01:
+            sup.append({**z, "pct": gap * 100})
+    res.sort(key=lambda z: z["price"])
+    sup.sort(key=lambda z: -z["price"])
+    # on garde d'abord les zones solides ; les repères isolés ne complètent que s'il en manque
+    def pick(zs, n=4):
+        solid = [z for z in zs if z["score"] >= 2][:n]
+        return solid if len(solid) >= 2 else zs[:n]
+    res, sup = pick(res), pick(sup)
+    projections = []
+    if not res:                                           # cours à son plus haut : aucune résistance passée
+        rng = hi52 - lo52
+        for r, lab in ((1.272, "projection Fibonacci 127,2 %"), (1.618, "projection Fibonacci 161,8 %")):
+            lvl = lo52 + r * rng
+            if lvl > price * 1.01:
+                projections.append({"price": lvl, "score": 1.0, "labels": [lab + " (zone inexplorée, spéculatif)"], "pct": (lvl / price - 1) * 100, "last": None})
+
+    # --- repères de prix de vente
+    targets: list[dict] = []
+    first_res = next((z for z in res if z["score"] >= 2), res[0] if res else None)
+    if first_res:
+        targets.append({"label": "Résistance technique la plus proche", "price": first_res["price"], "kind": "technique",
+                        "why": "Zone où le cours a déjà buté : une partie des investisseurs vend à ce niveau."})
+    elif projections:
+        targets.append({"label": "Projection technique (cours à son plus haut)", "price": projections[0]["price"], "kind": "technique",
+                        "why": "Pas de résistance passée à ce prix : repère théorique, à prendre avec prudence."})
+    if val.get("ok") and val.get("ref"):
+        ref = float(val["ref"])
+        tag = " (approx.)" if c.is_financial else ""
+        targets.append({"label": f"Valeur estimée{tag}", "price": ref, "kind": "fondamental",
+                        "why": "Prix « raisonnable » selon la méthode de la vidéo. Au-dessus, tu paies plus que ce que l'entreprise devrait rapporter."})
+        targets.append({"label": f"Zone de survalorisation (valeur + {fnum(SELL_PREMIUM * 100, 0)} %)", "price": ref * (1 + SELL_PREMIUM), "kind": "fondamental",
+                        "why": "Le prix dépasse nettement la valeur estimée : zone où beaucoup d'investisseurs « value » allègent ou vendent."})
+    peers_cr = next((x for x in criteria if x.key == "concurrents"), None)
+    pe_now = peers_cr.data.get("pe") if peers_cr and peers_cr.data else None
+    if pe_now:
+        med = peers_cr.data.get("median")
+        if med:
+            targets.append({"label": "Au P/E médian des concurrents", "price": price * float(med) / float(pe_now), "kind": "relatif",
+                            "why": "Prix si l'action se payait autant que ses concurrents pour chaque euro de bénéfice (à bénéfice constant)."})
+        hist = peers_cr.data.get("hist")
+        if hist is not None and len(hist) >= 2:
+            targets.append({"label": "Au P/E moyen de son historique", "price": price * float(hist.mean()) / float(pe_now), "kind": "relatif",
+                            "why": "Prix si l'action retrouvait le niveau de valorisation qu'elle a eu en moyenne sur la période."})
+    for t in targets:
+        t["pct"] = (t["price"] / price - 1) * 100
+        t["eur"] = t["price"] / eur["rate"] if eur and eur.get("rate") and c.currency != "EUR" else None
+    targets.sort(key=lambda t: t["price"])
+    above = [t for t in targets if t["pct"] > 0.5]
+
+    # --- lecture simple
+    reading = []
+    near_res = res[0] if res else None
+    near_sup = sup[0] if sup else None
+    if near_res:
+        reading.append(f"La résistance la plus proche est à {fmoney(near_res['price'], c.currency)} ({'+' if near_res['pct'] >= 0 else ''}{fnum(near_res['pct'], 1)} %).")
+    else:
+        reading.append("Le cours est à son plus haut de la période : aucune résistance passée au-dessus (zone inexplorée).")
+    if near_sup:
+        reading.append(f"Le support le plus proche est à {fmoney(near_sup['price'], c.currency)} ({fnum(near_sup['pct'], 1)} %) : "
+                       "si le cours passe franchement dessous, la tendance se dégrade.")
+    if ma200:
+        reading.append("Le cours est au-dessus de sa moyenne 200 jours (tendance de fond haussière)." if price >= ma200
+                       else "Le cours est sous sa moyenne 200 jours (tendance de fond baissière).")
+    fundamentals = [t for t in targets if t["kind"] == "fondamental"]
+    if fundamentals and price > fundamentals[0]["price"]:
+        reading.append("⚠️ Le cours dépasse déjà la valeur estimée : d'un point de vue « Buffett », la prudence s'impose avant d'acheter plus.")
+    if not above:
+        reading.append("Tous les repères calculés sont sous le cours actuel : il n'y a pas de cible de vente au-dessus, mais le prix est déjà élevé par rapport à eux.")
+    else:
+        reading.append(f"{len(above)} repère(s) de vente au-dessus du cours, de {fmoney(above[0]['price'], c.currency)} à {fmoney(above[-1]['price'], c.currency)}.")
+    return {"ok": True, "price": price, "resistances": res, "supports": sup, "projections": projections, "targets": targets,
+            "ma50": ma50, "ma200": ma200, "hi52": hi52, "lo52": lo52, "reading": reading, "currency": c.currency,
+            "buy_price": val.get("buy_price") if val.get("ok") else None, "ref": val.get("ref") if val.get("ok") else None}
+
+
+# --------------------------------------------------------------------------------------
 # Avis global
 # --------------------------------------------------------------------------------------
 POINTS = {"good": 2, "ok": 1, "bad": 0}
@@ -1457,7 +1620,26 @@ EXPLAIN = {
     },
 }
 
+LEVELS_HELP = {
+    "quoi": "Un prix de **résistance** est un niveau au-dessus du cours où l'action a déjà « buté » plusieurs fois : des vendeurs s'y présentent, "
+            "et la hausse s'arrête souvent. Un **support** est son contraire, un niveau en dessous où la baisse s'est déjà arrêtée parce que des acheteurs reviennent. "
+            "Les repères de **prix de vente** regroupent ces niveaux et les valeurs issues de l'analyse (valeur estimée, P/E).",
+    "pourquoi": "Dans la méthode de la vidéo, on achète sous la valeur estimée. Mais il faut aussi savoir à quel prix on envisage de vendre ou d'alléger : "
+                "quand le cours dépasse nettement la valeur de l'entreprise, ou quand il atteint une zone où il a toujours été refoulé.",
+    "lire": "Plus une zone a été touchée de fois (ou cumule plusieurs repères : plus haut, moyenne mobile, Fibonacci…), plus elle est **forte**. "
+            "Les repères « fondamentaux » (valeur estimée) viennent des comptes ; les repères « techniques » viennent uniquement de l'historique du cours.",
+    "piege": "Ce sont des probabilités, jamais des certitudes : un niveau peut être franchi. Un investisseur « Buffett » vend surtout si l'entreprise se dégrade "
+             "ou si le prix devient très supérieur à la valeur, pas à chaque résistance. Ce n'est pas un conseil de vente.",
+    "termes": ["Résistance", "Support", "Moyenne mobile (50 / 200 jours)", "Plus haut / plus bas 52 semaines", "Fibonacci", "Zone de survalorisation"],
+}
+
 GLOSSARY = {
+    "Résistance": "Niveau de prix au-dessus du cours actuel où la hausse a déjà été stoppée plusieurs fois (des vendeurs s'y présentent).",
+    "Support": "Niveau de prix sous le cours actuel où la baisse a déjà été stoppée plusieurs fois (des acheteurs reviennent).",
+    "Moyenne mobile (50 / 200 jours)": "Moyenne des cours des 50 (ou 200) derniers jours de Bourse. Sert de repère de tendance : cours au-dessus = tendance plutôt haussière.",
+    "Plus haut / plus bas 52 semaines": "Le prix le plus élevé / le plus bas atteint sur les 12 derniers mois. Repères très suivis par les investisseurs.",
+    "Fibonacci": "Niveaux calculés à 38,2 %, 50 % et 61,8 % de l'écart entre le plus bas et le plus haut de l'année. Beaucoup d'investisseurs les surveillent, ce qui les rend parfois « auto-réalisateurs ».",
+    "Zone de survalorisation": "Zone où le cours dépasse nettement la valeur estimée de l'entreprise (ici : valeur + 15 %). Signal de prudence, pas d'ordre de vente.",
     "Action": "Une petite part de propriété d'une entreprise. Acheter une action, c'est devenir copropriétaire (minuscule) de l'entreprise.",
     "Ticker": "Le « code court » d'une action en Bourse (ex. TTE.PA pour TotalEnergies à Paris, AAPL pour Apple). Le suffixe indique la place : .PA Paris, .L Londres.",
     "ISIN": "Code international à 12 caractères qui identifie un titre de façon unique (ex. FR0000120271).",
@@ -1686,6 +1868,85 @@ def render_choices(choices: list[dict]):
         st.rerun()
 
 
+def render_levels(lv: dict, c: Company, p: Params, beginner: bool = False):
+    import streamlit as st
+    import plotly.graph_objects as go
+
+    ACC, GREY, GOOD, BAD = "#4C78A8", "#9AA0A6", "#2E9E5B", "#D64545"
+    st.markdown("### 🎯 Prix de vente & résistances")
+    st.caption("Information complémentaire, **non notée** : où le cours risque de buter, et à quels prix envisager de vendre ou d'alléger. "
+               "Ce ne sont pas des prévisions.")
+    if not lv.get("ok"):
+        st.info(lv.get("reason", "Niveaux indisponibles."))
+        return
+    cur = lv["currency"]
+    show_eur = any(t.get("eur") for t in lv["targets"]) or c.currency != "EUR"
+    for line in lv["reading"]:
+        st.markdown(f"- {line}")
+
+    # graphique : cours + moyennes + niveaux
+    px = c.prices.dropna()
+    fig = go.Figure()
+    fig.add_scatter(x=px.index, y=px.values, mode="lines", line=dict(color=ACC, width=1.8), name="Cours")
+    for n, col in ((50, GREY), (200, "#8E6BBF")):
+        if len(px) >= n:
+            ma = px.rolling(n).mean()
+            fig.add_scatter(x=ma.index, y=ma.values, mode="lines", line=dict(color=col, width=1.2, dash="dot"), name=f"Moyenne {n} j")
+    for z in lv["resistances"][:3] + lv["projections"][:1]:
+        fig.add_hline(y=z["price"], line_dash="dash", line_color=BAD, line_width=1.3,
+                      annotation_text=f"R {fnum(z['price'], 2 if z['price'] < 100 else 0)}", annotation_position="top left",
+                      annotation_font_color=BAD)
+    for z in lv["supports"][:3]:
+        fig.add_hline(y=z["price"], line_dash="dash", line_color=GOOD, line_width=1.3,
+                      annotation_text=f"S {fnum(z['price'], 2 if z['price'] < 100 else 0)}", annotation_position="bottom left",
+                      annotation_font_color=GOOD)
+    if lv.get("ref"):
+        fig.add_hline(y=lv["ref"], line_dash="longdash", line_color=ACC, line_width=1.6,
+                      annotation_text=f"Valeur estimée {fnum(lv['ref'], 0)}", annotation_position="top right", annotation_font_color=ACC)
+    if lv.get("buy_price"):
+        fig.add_hline(y=lv["buy_price"], line_dash="longdash", line_color=GOOD, line_width=1.6,
+                      annotation_text=f"Achat visé {fnum(lv['buy_price'], 0)}", annotation_position="bottom right", annotation_font_color=GOOD)
+    fig.update_layout(title=f"Cours, résistances (R) et supports (S) — {CUR_SYMBOL.get(cur, cur)}", showlegend=True,
+                      legend=dict(orientation="h", y=-0.15))
+    _chart_layout(fig, 380)
+    fig.update_layout(showlegend=True, dragmode=False)
+    st.plotly_chart(fig, width="stretch", key="chart_levels", config={"displayModeBar": False, "scrollZoom": False})
+
+    # repères de prix de vente
+    if lv["targets"]:
+        st.markdown("**Repères de prix de vente** (du plus bas au plus haut)")
+        rows = []
+        for t in lv["targets"]:
+            row = {"Repère": t["label"], "Prix": fmoney(t["price"], cur), "Écart / cours": f"{'+' if t['pct'] >= 0 else ''}{fnum(t['pct'], 1)} %",
+                   "Type": t["kind"]}
+            if show_eur:
+                row["≈ en €"] = fmoney(t["eur"], "EUR") if t.get("eur") else "—"
+            rows.append(row)
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        with st.expander("Que veut dire chaque repère ?"):
+            for t in lv["targets"]:
+                st.markdown(f"- **{t['label']}** : {t['why']}")
+
+    # niveaux
+    for title, zs, icon in (("Résistances (au-dessus du cours)", lv["resistances"] + lv["projections"], "🔴"),
+                            ("Supports (sous le cours)", lv["supports"], "🟢")):
+        st.markdown(f"**{icon} {title}**")
+        if not zs:
+            st.caption("Aucun niveau marquant détecté.")
+            continue
+        rows = [{"Niveau": fmoney(z["price"], cur), "Écart": f"{'+' if z['pct'] >= 0 else ''}{fnum(z['pct'], 1)} %",
+                 "Force": _strength(z["score"]), "Origine": " + ".join(z["labels"])} for z in zs]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    with st.expander("📘 Comprendre ces niveaux", expanded=beginner):
+        st.markdown(f"**C'est quoi ?** {LEVELS_HELP['quoi']}")
+        st.markdown(f"**Pourquoi c'est important ?** {LEVELS_HELP['pourquoi']}")
+        st.markdown(f"**Comment lire le résultat ?** {LEVELS_HELP['lire']}")
+        st.markdown(f"**⚠️ À savoir :** {LEVELS_HELP['piege']}")
+        st.markdown("**Mots à connaître**")
+        for t in LEVELS_HELP["termes"]:
+            st.markdown(f"- **{t}** : {GLOSSARY[t]}")
+
+
 def render_beginner_guide():
     import streamlit as st
 
@@ -1870,6 +2131,11 @@ def main():
                     st.markdown(f"- [{n['title']}]({n['url']}) — {n['source']} {n['date']}" if n.get("url") else f"- {n['title']}")
         if cr.key == "concurrents" and cr.data.get("origin"):
             st.caption(f"Concurrents ({cr.data['origin']}) : " + ", ".join(f"{x.name} ({'~' if x.approx else ''}{fnum(x.pe)})" for x in cr.data["peers"]))
+    try:
+        levels = compute_levels(c, p, val, criteria, eur)
+    except Exception as e:  # noqa: BLE001 — cette section ne doit jamais empêcher l'analyse principale
+        levels = {"ok": False, "reason": f"Niveaux indisponibles ({type(e).__name__})."}
+    render_levels(levels, c, p, beginner)
     render_glossary()
     st.caption("Méthode inspirée d'une vidéo pédagogique ; seuils et formules visibles dans le code. "
                "Ce n'est pas un conseil en investissement : fais tes propres recherches.")
