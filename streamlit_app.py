@@ -78,6 +78,11 @@ class Params:
     growth_ref: float = 0.03             # scénario de référence (3 % dans la vidéo)
     fcf_base: str = "avg3"               # "last" | "avg3" | "avg5"
     peers_manual: list[str] = field(default_factory=list)
+    amount_eur: float = 1000.0           # montant investi pour la plus-value nette
+    fee: float = 0.001                   # frais de courtage par ordre (0,1 %)
+    tax_cto: float = 0.314               # flat tax 2026 : 12,8 % + 18,6 % de prélèvements sociaux
+    tax_pea: float = 0.172               # PEA de 5 ans ou plus : prélèvements sociaux seuls
+    tax_pea_young: float = 0.30          # PEA de moins de 5 ans : 12,8 % + 17,2 %
 
 
 @dataclass
@@ -1440,6 +1445,149 @@ def best_sale_price(lv: dict, c: Company, eur: dict | None = None, buy_price: fl
 
 
 # --------------------------------------------------------------------------------------
+# DCF inversé, sensibilité de la valeur estimée, plus-value nette
+# --------------------------------------------------------------------------------------
+SENS_GROWTHS = (0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06)
+SENS_RATE_STEPS = (-0.02, -0.01, 0.0, 0.01, 0.02)
+
+
+def _fcf_cagr(series: pd.Series) -> float | None:
+    s = series.dropna()
+    if len(s) < 3 or s.iloc[0] <= 0 or s.iloc[-1] <= 0:
+        return None
+    return float((s.iloc[-1] / s.iloc[0]) ** (1 / (len(s) - 1)) - 1)
+
+
+def implied_growth(val: dict, c: Company, price: float, lo: float = -0.30, hi: float = 0.40) -> tuple[float | None, str]:
+    """Croissance annuelle du cash (10 ans) que le cours actuel « suppose », par dichotomie sur le DCF.
+    Retourne (g, "exact" | "below" | "above") : « below » = même à -30 %/an la valeur dépasse le cours."""
+    f = lambda g: dcf_per_share(val["base"], val["net_debt"], c.shares, val["r"], g)
+    flo, fhi = f(lo), f(hi)
+    if flo is None or fhi is None:
+        return None, "exact"
+    if flo > price:
+        return lo, "below"
+    if fhi < price:
+        return hi, "above"
+    a, b = lo, hi
+    for _ in range(80):
+        mid = (a + b) / 2
+        if f(mid) < price:
+            a = mid
+        else:
+            b = mid
+    return (a + b) / 2, "exact"
+
+
+def reverse_dcf(c: Company, p: Params, val: dict) -> dict:
+    """Quelle croissance le marché a-t-il « dans la tête » ? À comparer au scénario de référence et à l'historique."""
+    if c.is_financial:
+        return {"ok": False, "reason": "Non applicable aux banques et assurances (leur valeur ne se calcule pas à partir du free cash flow)."}
+    if not val.get("ok") or not c.price or not c.shares:
+        return {"ok": False, "reason": val.get("reason") or "Valorisation indisponible."}
+    g, mode = implied_growth(val, c, float(c.price))
+    if g is None:
+        return {"ok": False, "reason": "Calcul impossible avec ces hypothèses."}
+    a = c.annual
+    hist_fcf = _fcf_cagr(a["fcf"]) if "fcf" in a.columns else None
+    hist_rev = _fcf_cagr(a["revenue"]) if "revenue" in a.columns else None
+    ref = p.growth_ref
+    hist_ref = max([h for h in (hist_fcf, hist_rev) if h is not None], default=None)
+    if mode == "below":
+        status, text = "good", "Le cours est si bas qu'il suppose un déclin du cash de plus de 30 % par an : le marché est extrêmement pessimiste."
+    elif mode == "above":
+        status, text = "bad", "Le cours suppose plus de 40 % de croissance du cash par an pendant 10 ans : c'est très exigeant, voire irréaliste."
+    elif g <= 0:
+        status, text = "good", f"Le cours suppose que le cash {'stagne' if abs(g) < 0.005 else 'recule'} ({fnum(g * 100, 1)} %/an) : le marché est très prudent."
+    elif g <= ref:
+        status, text = "good", (f"Le cours suppose {fnum(g * 100, 1)} % de croissance du cash par an, soit moins que ton scénario de référence "
+                                f"({fnum(ref * 100, 0)} %) : le marché demande peu.")
+    elif g <= max(ref, hist_ref if hist_ref is not None else 0) + 0.01:
+        status, text = "ok", (f"Le cours suppose {fnum(g * 100, 1)} % de croissance du cash par an : plausible au regard de l'historique "
+                              "de l'entreprise, sans marge d'erreur importante.")
+    else:
+        status, text = "bad", (f"Le cours suppose {fnum(g * 100, 1)} % de croissance du cash par an pendant 10 ans, nettement plus que ton scénario "
+                               f"({fnum(ref * 100, 0)} %) et que l'historique : le marché est exigeant.")
+    return {"ok": True, "implied": g, "mode": mode, "status": status, "text": text, "ref": ref, "hist_fcf": hist_fcf, "hist_rev": hist_rev,
+            "r": val["r"], "price": float(c.price), "currency": c.currency}
+
+
+def sensitivity_grid(c: Company, p: Params, val: dict) -> dict:
+    """Valeur par action selon le coût du capital (lignes) et la croissance du cash (colonnes)."""
+    if c.is_financial or not val.get("ok"):
+        return {"ok": False, "reason": ("Non applicable aux banques et assurances." if c.is_financial else val.get("reason", "Valorisation indisponible."))}
+    r0 = float(val["r"])
+    rates = [r0 + d for d in SENS_RATE_STEPS if r0 + d > 0.04]
+    grid = [[dcf_per_share(val["base"], val["net_debt"], c.shares, r, g) for g in SENS_GROWTHS] for r in rates]
+    flat = [v for row in grid for v in row if v is not None]
+    if not flat:
+        return {"ok": False, "reason": "Calcul impossible avec ces hypothèses."}
+    price = float(c.price)
+    ri = min(range(len(rates)), key=lambda i: abs(rates[i] - r0))
+    gi = min(range(len(SENS_GROWTHS)), key=lambda j: abs(SENS_GROWTHS[j] - p.growth_ref))
+    core = [grid[i][j] for i in range(max(0, ri - 1), min(len(rates), ri + 2)) for j in range(max(0, gi - 1), min(len(SENS_GROWTHS), gi + 2))
+            if grid[i][j] is not None]
+    return {"ok": True, "rates": rates, "growths": list(SENS_GROWTHS), "grid": grid, "price": price, "currency": c.currency,
+            "central": (ri, gi), "share_above": sum(v >= price for v in flat) / len(flat), "n": len(flat),
+            "low": min(core), "high": max(core), "min": min(flat), "max": max(flat)}
+
+
+def sens_cell_class(v: float | None, price: float) -> str:
+    if v is None:
+        return "na"
+    return "good" if v >= price else "ok" if v >= price * 0.85 else "bad"
+
+
+def sens_html(sg: dict) -> str:
+    """Tableau HTML (fond semi-transparent : lisible en thème clair comme sombre)."""
+    bg = {"good": "rgba(46,158,91,.25)", "ok": "rgba(224,160,48,.25)", "bad": "rgba(214,69,69,.22)", "na": "transparent"}
+    nd = 1 if sg["price"] < 100 else 0
+    head = "".join(f"<th style='padding:4px 8px;text-align:center'>{fnum(g * 100, 0)} %</th>" for g in sg["growths"])
+    rows = []
+    for i, r in enumerate(sg["rates"]):
+        cells = []
+        for j, v in enumerate(sg["grid"][i]):
+            cls = sens_cell_class(v, sg["price"])
+            outline = "outline:2px solid currentColor;outline-offset:-2px;font-weight:700;" if (i, j) == sg["central"] else ""
+            cells.append(f"<td style='padding:4px 8px;text-align:center;background:{bg[cls]};{outline}'>{fnum(v, nd) if v is not None else 'n/d'}</td>")
+        rows.append(f"<tr><th style='padding:4px 8px;text-align:right;white-space:nowrap'>{fnum(r * 100, 1)} %</th>{''.join(cells)}</tr>")
+    return ("<div style='overflow-x:auto'><table style='border-collapse:collapse;font-size:0.9rem;width:100%'>"
+            f"<tr><th style='padding:4px 8px;text-align:right'>Coût du capital ↓ / croissance du cash →</th>{head}</tr>{''.join(rows)}</table></div>")
+
+
+def net_gain(amount: float, buy: float, sell: float, fee: float, tax_rate: float) -> dict | None:
+    """Plus-value nette d'un aller-retour : frais à l'achat et à la vente, impôt sur le gain après frais (pas d'impôt en cas de perte)."""
+    if not (amount > 0 and buy > 0 and sell > 0):
+        return None
+    position = amount / (1 + fee)                      # part du montant réellement investie après frais d'achat
+    proceeds = position * sell / buy
+    sale_fee = proceeds * fee
+    gain = proceeds - sale_fee - amount
+    tax = max(gain, 0.0) * tax_rate
+    return {"amount": amount, "proceeds": proceeds, "fees": (amount - position) + sale_fee, "gain": gain, "tax": tax,
+            "net": gain - tax, "net_pct": (gain - tax) / amount * 100, "gross_pct": (sell / buy - 1) * 100}
+
+
+def tax_regimes(p: Params) -> list[tuple[str, float]]:
+    return [("Compte-titres (flat tax)", p.tax_cto), ("PEA de 5 ans ou plus", p.tax_pea), ("PEA de moins de 5 ans", p.tax_pea_young)]
+
+
+def net_scenarios(best: dict | None, buy_price: float | None, price: float | None, p: Params) -> list[dict]:
+    """Plus-value nette si on achète au cours actuel ou au prix d'achat visé, puis qu'on vend à la cible, par enveloppe fiscale."""
+    if not best or not best.get("ok") or not price:
+        return []
+    rows = []
+    for label, buy in (("Achat au cours actuel", price), ("Achat au prix d'achat visé", buy_price)):
+        if not buy:
+            continue
+        for reg, rate in tax_regimes(p):
+            g = net_gain(p.amount_eur, buy, best["price"], p.fee, rate)
+            if g:
+                rows.append({"scenario": label, "regime": reg, "rate": rate, **g})
+    return rows
+
+
+# --------------------------------------------------------------------------------------
 # Avis global
 # --------------------------------------------------------------------------------------
 POINTS = {"good": 2, "ok": 1, "bad": 0}
@@ -2005,6 +2153,466 @@ def render_levels(lv: dict, c: Company, p: Params, beginner: bool = False):
             st.markdown(f"- **{t}** : {GLOSSARY[t]}")
 
 
+HELP_REVERSE = {
+    "quoi": "Le DCF classique part d'une croissance supposée pour calculer une valeur. Le **DCF inversé** fait le chemin contraire : il part du **cours actuel** "
+            "et cherche quelle croissance annuelle du cash il faudrait pour que ce prix soit justifié.",
+    "pourquoi": "C'est la meilleure façon de savoir ce que le marché « a dans la tête ». Si le cours suppose 2 % de croissance et que l'entreprise a toujours fait mieux, "
+                "le prix est prudent. S'il suppose 12 % alors qu'elle n'a jamais dépassé 3 %, le marché est très optimiste.",
+    "lire": "On compare le chiffre à ton scénario de référence (réglages) et à la croissance passée du cash et du chiffre d'affaires. "
+            "Plus le chiffre « supposé » est bas, plus la marge d'erreur est grande en ta faveur.",
+    "piege": "Le résultat dépend du coût du capital et de la base de cash choisis. Pour une entreprise cyclique, la croissance passée peut être trompeuse.",
+}
+HELP_SENS = {
+    "quoi": "La valeur estimée n'est pas un chiffre exact : elle change selon deux hypothèses, la **croissance du cash** et le **coût du capital**. "
+            "Le tableau montre la valeur par action pour 35 combinaisons.",
+    "pourquoi": "Plutôt que de croire à un seul prix, tu vois la **fourchette**. Si la plupart des cases sont au-dessus du cours, l'action est bon marché dans beaucoup de scénarios. "
+                "Si presque toutes sont en dessous, le prix repose sur des hypothèses optimistes.",
+    "lire": "🟩 valeur au-dessus du cours · 🟧 jusqu'à 15 % en dessous · 🟥 plus de 15 % en dessous. La case entourée est ton scénario de référence.",
+    "piege": "Un coût du capital plus bas ou une croissance plus haute font monter la valeur : ne retiens pas la case la plus favorable.",
+}
+HELP_NET = {
+    "quoi": "La **plus-value nette** est ce qui te reste réellement après les frais de courtage et l'impôt. Elle est calculée pour un aller-retour : achat puis vente à la cible.",
+    "pourquoi": "Une plus-value brute de +10 % ne rapporte pas +10 %. Selon l'enveloppe (compte-titres ou PEA), l'impôt en retire de 17 % à 31 % : "
+                "c'est le chiffre qui compte pour décider si l'opération vaut le coup.",
+    "lire": "Chaque ligne donne le gain net en euros et en % du montant investi. Les taux et les frais se règlent dans la barre latérale (« Fiscalité et frais »).",
+    "piege": "Simplifié : on ignore les dividendes, la retenue à la source sur les titres étrangers, l'évolution du taux de change entre l'achat et la vente, "
+             "les moins-values reportables et ta situation personnelle. Les taux par défaut (flat tax 31,4 % en 2026, PEA 17,2 %) sont à vérifier : "
+             "ce n'est pas un conseil fiscal.",
+}
+GLOSSARY.update({
+    "DCF inversé": "Calcul à l'envers du DCF : à partir du cours actuel, on cherche la croissance annuelle du cash que le marché anticipe.",
+    "Sensibilité": "Variation du résultat quand on change une hypothèse. Ici : combien vaut l'action si la croissance ou le coût du capital sont un peu différents.",
+    "Plus-value nette": "Gain réel après frais de courtage et impôt. C'est ce qui reste dans ta poche.",
+    "Flat tax (PFU)": "Prélèvement forfaitaire unique sur les gains d'un compte-titres : 12,8 % d'impôt + 18,6 % de prélèvements sociaux = 31,4 % en 2026.",
+    "PEA": "Plan d'épargne en actions : après 5 ans, les gains ne supportent que les prélèvements sociaux (17,2 % par défaut ici, à vérifier). Retirer avant 5 ans entraîne la clôture du plan.",
+    "Compte-titres (CTO)": "Compte classique pour acheter des actions du monde entier. Les gains sont soumis à la flat tax.",
+})
+
+
+def _help_block(h: dict, title: str, expanded: bool = False, terms: tuple = ()):
+    import streamlit as st
+
+    with st.expander(title, expanded=expanded):
+        st.markdown(f"**C'est quoi ?** {h['quoi']}")
+        st.markdown(f"**Pourquoi c'est important ?** {h['pourquoi']}")
+        st.markdown(f"**Comment lire le résultat ?** {h['lire']}")
+        st.markdown(f"**⚠️ À savoir :** {h['piege']}")
+        if terms:
+            st.markdown("**Mots à connaître**")
+            for t in terms:
+                st.markdown(f"- **{t}** : {GLOSSARY[t]}")
+
+
+def render_valuation_extras(rdcf: dict | None, sens: dict | None, nets: list, c: Company, p: Params, best: dict | None, beginner: bool = False):
+    import streamlit as st
+
+    cur = c.currency
+    st.markdown("### 🔎 Ce que le cours suppose (DCF inversé)")
+    if not rdcf or not rdcf.get("ok"):
+        st.info((rdcf or {}).get("reason", "DCF inversé indisponible."))
+    else:
+        cols = st.columns(3)
+        shown = f"{'< −30' if rdcf['mode'] == 'below' else '> 40' if rdcf['mode'] == 'above' else fnum(rdcf['implied'] * 100, 1)} %/an"
+        cols[0].metric("Croissance du cash supposée par le cours", shown, help="Sur 10 ans, au coût du capital de l'analyse.")
+        cols[1].metric("Ton scénario de référence", f"{fnum(rdcf['ref'] * 100, 0)} %/an")
+        hist = rdcf.get("hist_fcf")
+        cols[2].metric("Croissance passée du cash (FCF)", f"{fnum(hist * 100, 1)} %/an" if hist is not None else "n/d",
+                       help="Taux de croissance annuel moyen du free cash flow sur les exercices disponibles.")
+        if rdcf.get("hist_rev") is not None:
+            st.caption(f"Croissance passée du chiffre d'affaires : {fnum(rdcf['hist_rev'] * 100, 1)} %/an.")
+        getattr(st, {"good": "success", "ok": "warning", "bad": "error"}[rdcf["status"]])(rdcf["text"])
+    _help_block(HELP_REVERSE, "📘 Comprendre le DCF inversé", beginner, ("DCF inversé", "DCF (flux de trésorerie actualisés)", "Coût du capital"))
+
+    st.markdown("### 🧪 Sensibilité de la valeur estimée")
+    if not sens or not sens.get("ok"):
+        st.info((sens or {}).get("reason", "Sensibilité indisponible."))
+    else:
+        st.markdown(sens_html(sens), unsafe_allow_html=True)
+        st.caption(f"Valeur par action en {CUR_SYMBOL.get(cur, cur)} · cours actuel {fmoney(sens['price'], cur)} · 🟩 ≥ cours · 🟧 jusqu'à −15 % · 🟥 moins · case entourée = scénario de référence.")
+        st.markdown(f"**Fourchette autour du scénario de référence** (±1 point de croissance et de coût du capital) : "
+                    f"**{fmoney(sens['low'], cur, 0)} à {fmoney(sens['high'], cur, 0)}**. "
+                    f"Le cours actuel est justifié dans **{fnum(sens['share_above'] * 100, 0)} %** des {sens['n']} combinaisons testées.")
+    _help_block(HELP_SENS, "📘 Comprendre la sensibilité", beginner, ("Sensibilité", "Coût du capital", "Valeur intrinsèque"))
+
+    st.markdown("### 💶 Plus-value nette (après frais et impôt)")
+    if not nets:
+        st.info((best or {}).get("reason", "Pas de prix de vente estimé : plus-value nette indisponible."))
+    else:
+        st.caption(f"Pour {fnum(p.amount_eur, 0)} € investis, frais de {fnum(p.fee * 100, 2)} % par ordre, vente au prix visé "
+                   f"{fmoney(best['price'], cur)}. Taux modifiables dans la barre latérale.")
+        rows = [{"Achat": r["scenario"], "Enveloppe": f"{r['regime']} ({fnum(r['rate'] * 100, 1)} %)",
+                 "Gain brut %": f"{'+' if r['gross_pct'] >= 0 else ''}{fnum(r['gross_pct'], 1)} %",
+                 "Frais": f"{fnum(r['fees'], 2)} €", "Impôt": f"{fnum(r['tax'], 2)} €",
+                 "Gain net": f"{'+' if r['net'] >= 0 else ''}{fnum(r['net'], 2)} €",
+                 "Net %": f"{'+' if r['net_pct'] >= 0 else ''}{fnum(r['net_pct'], 1)} %"} for r in nets]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        if c.currency != "EUR":
+            st.caption("Calcul en pourcentage du cours : l'évolution du taux de change entre l'achat et la vente n'est pas prise en compte.")
+    _help_block(HELP_NET, "📘 Comprendre la plus-value nette", beginner,
+                ("Plus-value nette", "Flat tax (PFU)", "PEA", "Compte-titres (CTO)"))
+
+
+# --------------------------------------------------------------------------------------
+# Fiche de suivi PDF (générée à la demande)
+# --------------------------------------------------------------------------------------
+PDF_ACCENT = "#1F3A5F"
+PDF_INK = "#1B1F24"
+PDF_GREY = "#6B7280"
+PDF_LINE = "#D9DDE3"
+PDF_STATUS = {"good": "#2E9E5B", "ok": "#E0A030", "bad": "#D64545", "na": "#9AA0A6", "info": "#9AA0A6"}
+PDF_STATUS_TXT = {"good": "Bon", "ok": "Moyen", "bad": "Faible", "na": "n/d", "info": "Info"}
+_PDF_FONTS: dict = {}
+
+
+def _pdf_fonts() -> tuple[str, str]:
+    """Polices Vera fournies avec reportlab (accents, €, ≈ ; pas d'emoji)."""
+    import os
+    import reportlab
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    if not _PDF_FONTS:
+        d = os.path.join(os.path.dirname(reportlab.__file__), "fonts")
+        pdfmetrics.registerFont(TTFont("Vera", os.path.join(d, "Vera.ttf")))
+        pdfmetrics.registerFont(TTFont("Vera-Bold", os.path.join(d, "VeraBd.ttf")))
+        pdfmetrics.registerFontFamily("Vera", normal="Vera", bold="Vera-Bold", italic="Vera", boldItalic="Vera-Bold")
+        _PDF_FONTS["glyphs"] = set(pdfmetrics.getFont("Vera").face.charToGlyph.keys())
+    return "Vera", "Vera-Bold"
+
+
+def pdf_text(s) -> str:
+    """Texte sûr pour la police du PDF : espaces insécables normalisés, flèches remplacées, emoji et glyphes absents retirés."""
+    _pdf_fonts()
+    s = str(s if s is not None else "")
+    for a, b in (("\u202f", " "), ("\u00a0", " "), ("→", "->"), ("↓", "v"), ("↑", "^"), ("✅", ""), ("❌", ""), ("🟠", ""), ("⚠️", "!"),
+                 ("−", "-"), ("’", "'"), ("‘", "'")):
+        s = s.replace(a, b)
+    out = "".join(ch for ch in s if ord(ch) in _PDF_FONTS["glyphs"] or ch in "\n")
+    return " ".join(out.split()) if "\n" not in out else out.strip()
+
+
+def _clip(s: str, n: int) -> str:
+    s = pdf_text(s)
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+def build_pdf(rep: dict) -> bytes:
+    """Fiche de suivi A4 de deux pages, sobre : synthèse + chiffres clés + critères + niveaux (p. 1), valorisation + plus-value nette + journal de suivi (p. 2)."""
+    import io
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import BaseDocTemplate, Flowable, Frame, PageBreak, PageTemplate, Paragraph, Spacer, Table, TableStyle
+
+    F, FB = _pdf_fonts()
+    col = colors.HexColor
+    W = A4[0] - 32 * mm                                     # largeur utile
+    T = lambda x: escape(pdf_text(x))
+
+    def st(name, size=9, lead=None, font=F, color=PDF_INK, **kw):
+        return ParagraphStyle(name, fontName=font, fontSize=size, leading=lead or size * 1.35, textColor=col(color), **kw)
+
+    s_small = st("small", 7.5, color=PDF_GREY)
+    s_label = st("label", 6.8, color=PDF_GREY, font=FB, charSpace=0.6)
+    s_body = st("body", 8.6, 11.8)
+    s_title = st("title", 22, 26, FB, PDF_INK)
+    s_sub = st("sub", 9.2, color=PDF_GREY)
+    s_h = st("h", 7.6, font=FB, color=PDF_ACCENT, charSpace=0.9)
+    s_val = st("val", 15, 18, FB)
+    s_cell = st("cell", 8.2, 10.4)
+    s_cellb = st("cellb", 8.2, 10.4, FB)
+    s_cellr = st("cellr", 8.2, 10.4, alignment=2)
+
+    cur = rep["currency"]
+    M = lambda v, nd=2: pdf_text(fmoney(v, cur, nd))
+    E = lambda v, nd=2: pdf_text(fmoney(v, "EUR", nd))
+    sign = lambda v, nd=1: f"{'+' if v >= 0 else ''}{fnum(v, nd)} %"
+
+    class Dot(Flowable):
+        def __init__(self, color, size=2.4 * mm):
+            super().__init__()
+            self.color, self.size = color, size
+            self.width = self.height = size
+
+        def draw(self):
+            self.canv.setFillColor(col(self.color))
+            self.canv.circle(self.size / 2, self.size / 2, self.size / 2, stroke=0, fill=1)
+
+    class Rule(Flowable):
+        def __init__(self, width, color=PDF_LINE, thick=0.5):
+            super().__init__()
+            self.width, self.height, self.color, self.thick = width, 1, color, thick
+
+        def draw(self):
+            self.canv.setStrokeColor(col(self.color))
+            self.canv.setLineWidth(self.thick)
+            self.canv.line(0, 0, self.width, 0)
+
+    class PriceChart(Flowable):
+        def __init__(self, width, height, px, levels, ref, buy):
+            super().__init__()
+            self.width, self.height, self.px, self.levels, self.ref, self.buy = width, height, px, levels, ref, buy
+
+        def draw(self):
+            c = self.canv
+            px = self.px
+            if px is None or len(px) < 10:
+                return
+            w = px.resample("W-FRI").last().dropna() if len(px) > 300 else px
+            lo, hi = float(px.min()), float(px.max())
+            extra = [v for v, _ in self.levels if lo * 0.8 <= v <= hi * 1.3]
+            if self.ref and lo * 0.8 <= self.ref <= hi * 1.3:
+                extra.append(self.ref)
+            ymin, ymax = min([lo] + extra) * 0.97, max([hi] + extra) * 1.03
+            left, right, bottom, top = 0, self.width - 30 * mm, 7 * mm, self.height - 2 * mm
+            X = lambda i: left + (right - left) * i / max(len(w) - 1, 1)
+            Y = lambda v: bottom + (top - bottom) * (v - ymin) / (ymax - ymin)
+            c.setStrokeColor(col(PDF_LINE)); c.setLineWidth(0.4)
+            c.line(left, bottom, right, bottom)
+            c.setFont(F, 6.3); c.setFillColor(col(PDF_GREY))
+            seen = set()
+            for i, d in enumerate(w.index):
+                if d.year not in seen and d.month <= 2:
+                    seen.add(d.year)
+                    c.drawString(X(i) - 6, bottom - 5 * mm + 3, str(d.year))
+                    c.line(X(i), bottom, X(i), bottom - 1.2)
+            labels: list = []                                # (y, texte, couleur, gras) : on décale les étiquettes qui se chevauchent
+
+            def hline(v, color, dash, label, bold=False):
+                if not (ymin <= v <= ymax):
+                    return
+                c.setStrokeColor(col(color)); c.setLineWidth(0.8 if bold else 0.6); c.setDash(*dash) if dash else c.setDash()
+                c.line(left, Y(v), right, Y(v)); c.setDash()
+                labels.append([Y(v), pdf_text(label), color, bold])
+            for v, lab in self.levels:
+                hline(v, PDF_STATUS["bad"] if lab.startswith("R") else PDF_STATUS["good"], (2, 2), lab)
+            if self.ref:
+                hline(self.ref, PDF_ACCENT, (5, 2), f"Valeur est. {fnum(self.ref, 0)}", True)
+            if self.buy:
+                hline(self.buy, PDF_STATUS["good"], None, f"Achat visé {fnum(self.buy, 0)}", True)
+            labels.append([Y(float(px.iloc[-1])), pdf_text(f"Cours {fnum(float(px.iloc[-1]), 2)}"), PDF_INK, True])
+            labels.sort(key=lambda l: l[0])
+            for i in range(1, len(labels)):                  # écart minimal de 7 pt entre deux étiquettes
+                if labels[i][0] - labels[i - 1][0] < 7:
+                    labels[i][0] = labels[i - 1][0] + 7
+            for y, txt, color, bold in labels:
+                c.setFillColor(col(color)); c.setFont(FB if bold else F, 6.5)
+                c.drawString(right + 1.5 * mm, y - 2, txt)
+            c.setDash(); c.setStrokeColor(col(PDF_INK)); c.setLineWidth(1.0)
+            p = c.beginPath()
+            for i, v in enumerate(w.values):
+                (p.moveTo if i == 0 else p.lineTo)(X(i), Y(float(v)))
+            c.drawPath(p, stroke=1, fill=0)
+            c.setFillColor(col(PDF_INK)); c.circle(X(len(w) - 1), Y(float(w.values[-1])), 1.6, stroke=0, fill=1)
+
+    def heading(txt):
+        return [Spacer(1, 4.5 * mm), Paragraph(T(txt.upper()), s_h), Spacer(1, 1.2 * mm), Rule(W, PDF_LINE), Spacer(1, 2.2 * mm)]
+
+    story = []
+    # ---- en-tête
+    head = Table([[Paragraph("FICHE DE SUIVI", s_label), Paragraph(T(rep["date"]), st("dt", 7.5, color=PDF_GREY, alignment=2))]], colWidths=[W * 0.6, W * 0.4])
+    head.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0)]))
+    story += [head, Spacer(1, 2.5 * mm), Paragraph(T(rep["name"]), s_title), Spacer(1, 0.8 * mm)]
+    sub = " · ".join(x for x in (rep["symbol"], rep["sector"], rep["industry"], f"cotée en {rep['currency']}") if x)
+    story += [Paragraph(T(sub), s_sub), Spacer(1, 3 * mm), Rule(W, PDF_INK, 0.9), Spacer(1, 3.5 * mm)]
+
+    # ---- verdict
+    lvl = rep["level"]
+    scores = " · ".join(x for x in (f"Qualité {fnum(rep['quality'], 0)}/100" if rep["quality"] is not None else "",
+                                    f"Attrait du prix {fnum(rep['valuation'], 0)}/100" if rep["valuation"] is not None else "") if x)
+    verdict = Table([["", [Paragraph(T(rep["verdict_title"]), st("vt", 11.5, 14, FB)), Spacer(1, 1 * mm),
+                           Paragraph(T(_clip(rep["verdict_text"], 330)), s_body), Spacer(1, 1 * mm), Paragraph(T(scores), s_small)]]],
+                    colWidths=[1.6 * mm, W - 1.6 * mm])
+    verdict.setStyle(TableStyle([("BACKGROUND", (0, 0), (0, 0), col(PDF_STATUS.get(lvl, PDF_STATUS["na"]))), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                                 ("LEFTPADDING", (1, 0), (1, 0), 4 * mm), ("TOPPADDING", (0, 0), (-1, -1), 1.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5)]))
+    story += [verdict, Spacer(1, 4 * mm)]
+
+    # ---- chiffres clés
+    def kcell(label, value, sub=""):
+        return [Paragraph(T(label.upper()), s_label), Spacer(1, 1 * mm), Paragraph(T(value), s_val), Spacer(1, 0.6 * mm), Paragraph(T(sub), s_small)]
+    price_sub = f"≈ {E(rep['price_eur'])}" if rep.get("price_eur") else rep["asof"]
+    buy = rep.get("buy_price")
+    ref = rep.get("ref")
+    best = rep.get("best") or {}
+    cells = [kcell("Cours actuel", M(rep["price"]), price_sub),
+             kcell("Achat visé", M(buy) if buy else "n/d", (f"≈ {E(rep['buy_eur'])} · " if rep.get("buy_eur") else "") + f"marge {fnum(rep['mos'] * 100, 0)} %"),
+             kcell("Valeur estimée", M(ref) if ref else "n/d", ("approx. (banque)" if rep["is_financial"] else f"scénario {fnum(rep['growth_ref'] * 100, 0)} %/an")),
+             kcell("Vente visée", M(best["price"]) if best.get("ok") else "n/d",
+                   (f"≈ {E(best['eur'])} · " if best.get("eur") else "") + (sign(best["gain_pct"]) if best.get("ok") else "")),
+             ]
+    kt = Table([cells], colWidths=[W / 4] * 4)
+    kt.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 2 * mm),
+                            ("LINEBEFORE", (1, 0), (-1, -1), 0.5, col(PDF_LINE)), ("LEFTPADDING", (1, 0), (-1, -1), 3.5 * mm)]))
+    story += [kt]
+    if rep["eur_note"]:
+        story += [Spacer(1, 1.5 * mm), Paragraph(T(rep["eur_note"]), s_small)]
+
+    # ---- critères
+    story += heading("Les 7 points de la méthode")
+    rows = [[Dot(PDF_STATUS.get(cr["status"], PDF_STATUS["na"])), Paragraph(T(cr["title"]), s_cellb), Paragraph(T(_clip(cr["headline"], 62)), s_cell),
+             Paragraph(T(PDF_STATUS_TXT.get(cr["status"], "")), st("cs", 8.2, 10.4, FB, PDF_STATUS.get(cr["status"], PDF_GREY), alignment=2))] for cr in rep["criteria"]]
+    ct = Table(rows, colWidths=[6 * mm, 66 * mm, W - 6 * mm - 66 * mm - 16 * mm, 16 * mm])
+    ct.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LINEBELOW", (0, 0), (-1, -1), 0.4, col(PDF_LINE)),
+                            ("TOPPADDING", (0, 0), (-1, -1), 2.0), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.0), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
+    story += [ct]
+
+    # ---- graphique
+    story += heading("Cours, résistances (R) et supports (S)")
+    story += [PriceChart(W, 46 * mm, rep.get("px"), rep.get("chart_levels", []), ref, buy)]
+
+    # ---- niveaux (page 1)
+    story += heading("Niveaux de prix")
+    zrows = [[Paragraph(T(h), st("lh", 7.2, 9, FB, PDF_GREY, alignment=0 if i in (0, 4) else 2)) for i, h in enumerate(("", "Niveau", "Écart", "Force", "Origine"))]]
+    zsty = []
+    for kind, zs, colr in (("Résistance", rep.get("resistances", []), PDF_STATUS["bad"]), ("Support", rep.get("supports", []), PDF_STATUS["good"])):
+        for z in zs[:3]:
+            zrows.append([Paragraph(T(kind), st("lk", 8.2, 10.4, FB, colr)), Paragraph(T(M(z["price"])), s_cellr), Paragraph(T(sign(z["pct"])), s_cellr),
+                          Paragraph(T(_strength(z["score"])), s_cellr), Paragraph(T(_clip(" + ".join(z["labels"]), 52)), s_cell)])
+    if len(zrows) == 1:
+        zrows.append([Paragraph(T("Aucun niveau marquant détecté."), s_cell), "", "", "", ""])
+    zt = Table(zrows, colWidths=[24 * mm, 26 * mm, 18 * mm, 20 * mm, W - 88 * mm], repeatRows=1)
+    zt.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -1), 0.4, col(PDF_LINE)), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                            ("TOPPADDING", (0, 0), (-1, -1), 1.6), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.6)]))
+    story += [zt]
+    if best.get("ok"):
+        steps = ([f"palier prudent {M(best['prudent'], 0)} ({sign(best['prudent_pct'])})"] if best.get("prudent") else []) + [f"cible {M(best['price'], 0)} ({sign(best['gain_pct'])})"] + \
+                ([f"ambitieux {M(best['ambitious'], 0)} ({sign(best['ambitious_pct'])})"] if best.get("ambitious") else [])
+        story += [Spacer(1, 1.6 * mm), Paragraph(T("Paliers de vente possibles : " + "  >  ".join(steps) + ". " + _clip(best["why"], 240)), s_small)]
+    story += [PageBreak()]
+
+    # ---- page 2 : valorisation
+    story += [Paragraph("VALORISATION", s_label), Spacer(1, 1 * mm), Rule(W, PDF_INK, 0.9)]
+    sens, rd = rep.get("sens"), rep.get("rdcf")
+    story += heading("Sensibilité de la valeur estimée")
+    if sens and sens.get("ok"):
+        nd = 1 if sens["price"] < 100 else 0
+        data = [[Paragraph(T("Coût du capital"), st("sh", 6.8, 8.4, FB, PDF_GREY, alignment=2))] + [Paragraph(T(f"{fnum(g * 100, 0)} %"), st("sg", 7.4, 9, FB, alignment=1)) for g in sens["growths"]]]
+        styles = []
+        for i, r in enumerate(sens["rates"]):
+            data.append([Paragraph(T(f"{fnum(r * 100, 1)} %"), st("sr", 7.6, 9, FB, alignment=2))] +
+                        [Paragraph(T(fnum(v, nd) if v is not None else "n/d"), st("sc", 7.6, 9, FB if (i, j) == sens["central"] else F, alignment=1)) for j, v in enumerate(sens["grid"][i])])
+            for j, v in enumerate(sens["grid"][i]):
+                cls = sens_cell_class(v, sens["price"])
+                styles.append(("BACKGROUND", (j + 1, i + 1), (j + 1, i + 1), col({"good": "#D5EFDF", "ok": "#F8E8C6", "bad": "#F6D3D3", "na": "#FFFFFF"}[cls])))
+        ci, cj = sens["central"]
+        styles.append(("BOX", (cj + 1, ci + 1), (cj + 1, ci + 1), 1.1, col(PDF_INK)))
+        sw = 28 * mm
+        stbl = Table(data, colWidths=[sw] + [(W - sw) / len(sens["growths"])] * len(sens["growths"]))
+        stbl.setStyle(TableStyle(styles + [("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 2.2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.2),
+                                           ("LINEBELOW", (0, 0), (-1, 0), 0.5, col(PDF_LINE))]))
+        story += [Paragraph(T("Lignes : coût du capital. Colonnes : croissance annuelle du cash pendant 10 ans."), s_small), Spacer(1, 1.2 * mm), stbl, Spacer(1, 1.6 * mm),
+                  Paragraph(T(f"Valeur par action en {CUR_SYMBOL.get(cur, cur)} · cours {M(sens['price'])} · vert : au-dessus du cours, orange : jusqu'à -15 %, rouge : moins · "
+                              f"case encadrée : scénario de référence. Fourchette autour de ce scénario : {M(sens['low'], 0)} à {M(sens['high'], 0)} ; "
+                              f"le cours est justifié dans {fnum(sens['share_above'] * 100, 0)} % des {sens['n']} combinaisons."), s_small)]
+    else:
+        story += [Paragraph(T((sens or {}).get("reason", "Non disponible.")), s_body)]
+
+    story += heading("Ce que le cours suppose (DCF inversé)")
+    if rd and rd.get("ok"):
+        shown = "moins de -30 %" if rd["mode"] == "below" else "plus de 40 %" if rd["mode"] == "above" else f"{fnum(rd['implied'] * 100, 1)} %"
+        hist = " · ".join(x for x in (f"FCF {fnum(rd['hist_fcf'] * 100, 1)} %/an" if rd.get("hist_fcf") is not None else "",
+                                      f"CA {fnum(rd['hist_rev'] * 100, 1)} %/an" if rd.get("hist_rev") is not None else "") if x) or "n/d"
+        story += [Paragraph(T(f"Croissance annuelle du cash supposée par le cours : {shown}  ·  scénario de référence : {fnum(rd['ref'] * 100, 0)} %  ·  croissance passée : {hist}"), s_cellb),
+                  Spacer(1, 1 * mm), Paragraph(T(rd["text"]), s_body)]
+    else:
+        story += [Paragraph(T((rd or {}).get("reason", "Non disponible.")), s_body)]
+
+    # ---- plus-value nette
+    story += heading("Plus-value nette (après frais et impôt)")
+    nets = rep.get("nets") or []
+    if nets:
+        data = [[Paragraph(T(h), st("nh", 7.2, 9, FB, PDF_GREY, alignment=0 if i < 2 else 2)) for i, h in enumerate(("Achat", "Enveloppe", "Gain brut", "Frais", "Impôt", "Gain net", "Net %"))]]
+        for r in nets:
+            data.append([Paragraph(T(r["scenario"].replace("Achat au ", "Au ")), s_cell), Paragraph(T(f"{r['regime']} ({fnum(r['rate'] * 100, 1)} %)"), s_cell),
+                         Paragraph(T(sign(r["gross_pct"])), s_cellr), Paragraph(T(f"{fnum(r['fees'], 2)} €"), s_cellr), Paragraph(T(f"{fnum(r['tax'], 2)} €"), s_cellr),
+                         Paragraph(T(f"{'+' if r['net'] >= 0 else ''}{fnum(r['net'], 2)} €"), st("gn", 8.2, 10.4, FB, alignment=2)), Paragraph(T(sign(r["net_pct"])), st("gp", 8.2, 10.4, FB, alignment=2))])
+        nt = Table(data, colWidths=[34 * mm, 54 * mm, 15 * mm, 14 * mm, 15 * mm, 24 * mm, W - 156 * mm], repeatRows=1)
+        nt.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -1), 0.4, col(PDF_LINE)), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                                ("TOPPADDING", (0, 0), (-1, -1), 1.8), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.8)]))
+        story += [nt, Spacer(1, 1.4 * mm), Paragraph(T(f"{fnum(rep['amount'], 0)} € investis, frais {fnum(rep['fee'] * 100, 2)} % par ordre, vente à {M(best['price'])}. "
+                                                       "Hors dividendes, retenue à la source, effet de change et situation personnelle ; taux à vérifier, ce n'est pas un conseil fiscal."), s_small)]
+    else:
+        story += [Paragraph(T("Pas de prix de vente estimé : plus-value nette indisponible."), s_body)]
+
+    # ---- journal de suivi
+    story += heading("Ma position")
+    hint = lambda v: Paragraph(T(v), s_small)
+    fields = [("Date d'achat", ""), ("Prix payé / quantité", f"visé : {M(buy) if buy else 'n/d'}"), ("Objectif de vente", f"estimé : {M(best['price']) if best.get('ok') else 'n/d'}"),
+              ("Alerte si le cours passe sous", f"support : {M(rep['supports'][0]['price']) if rep.get('supports') else 'n/d'}"), ("Revue prévue le", "")]
+    jt = Table([[Paragraph(T(a), s_cellb), "", hint(b)] for a, b in fields] + [[Paragraph("Notes", s_cellb), "", ""]] + [["", "", ""]] * 2,
+               colWidths=[60 * mm, W - 60 * mm - 44 * mm, 44 * mm], rowHeights=[6.4 * mm] * len(fields) + [6.4 * mm] * 3)
+    jt.setStyle(TableStyle([("LINEBELOW", (1, 0), (1, -1), 0.5, col(PDF_GREY)), ("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
+    story += [jt]
+    story += heading("Hypothèses de cette analyse")
+    story += [Paragraph(T(rep["assumptions"]), s_small)]
+    if rep.get("warnings"):
+        story += [Spacer(1, 1.5 * mm), Paragraph(T("À noter : " + " ".join(_clip(w, 150) for w in rep["warnings"][:2])), s_small)]
+
+    def footer(canvas, doc):
+        canvas.saveState()
+        canvas.setStrokeColor(col(PDF_LINE)); canvas.setLineWidth(0.5)
+        canvas.line(16 * mm, 13 * mm, A4[0] - 16 * mm, 13 * mm)
+        canvas.setFont(F, 6.6); canvas.setFillColor(col(PDF_GREY))
+        canvas.drawString(16 * mm, 9 * mm, pdf_text("Analyseur d'actions · méthode Buffett · données Yahoo Finance et BCE · aide à l'analyse, pas un conseil en investissement"))
+        canvas.drawRightString(A4[0] - 16 * mm, 9 * mm, f"{doc.page} / 2")
+        canvas.restoreState()
+
+    buf = io.BytesIO()
+    doc = BaseDocTemplate(buf, pagesize=A4, leftMargin=16 * mm, rightMargin=16 * mm, topMargin=14 * mm, bottomMargin=16 * mm,
+                          title=pdf_text(f"Fiche de suivi - {rep['name']}"), author="Analyseur d'actions")
+    doc.addPageTemplates([PageTemplate(id="p", frames=[Frame(16 * mm, 16 * mm, W, A4[1] - 30 * mm, id="f", leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)], onPage=footer)])
+    doc.build(story)
+    return buf.getvalue()
+
+
+def build_report(c: Company, p: Params, op: Opinion, criteria: list[Criterion], val: dict, levels: dict, best: dict | None,
+                 rdcf: dict | None, sens: dict | None, nets: list, eur: dict | None) -> dict:
+    """Rassemble ce que la fiche PDF affiche (mêmes chiffres que l'écran)."""
+    chart_levels = [(z["price"], f"R {fnum(z['price'], 0 if z['price'] >= 100 else 1)}") for z in (levels.get("resistances") or [])[:3]] + \
+                   [(z["price"], f"S {fnum(z['price'], 0 if z['price'] >= 100 else 1)}") for z in (levels.get("supports") or [])[:3]] if levels.get("ok") else []
+    return {
+        "name": c.name, "symbol": c.symbol, "sector": c.sector, "industry": c.industry, "currency": c.currency, "date": pd.Timestamp.now().strftime("%d/%m/%Y"),
+        "asof": f"données du {pd.Timestamp(c.asof).strftime('%d/%m/%Y')}", "price": c.price, "price_eur": (c.price / eur["rate"]) if eur and c.price else None,
+        "level": op.level, "verdict_title": op.title, "verdict_text": op.text, "quality": op.quality, "valuation": op.valuation,
+        "buy_price": op.buy_price, "buy_eur": op.buy_price_eur, "ref": val.get("ref") if val.get("ok") else None, "mos": p.margin_of_safety,
+        "growth_ref": p.growth_ref, "is_financial": c.is_financial, "best": best, "criteria": [{"title": x.title, "status": x.status, "headline": x.headline} for x in criteria if x.key != "cours"],
+        "px": c.prices, "chart_levels": chart_levels, "reading": levels.get("reading", []) if levels.get("ok") else [],
+        "resistances": levels.get("resistances", []) if levels.get("ok") else [], "supports": levels.get("supports", []) if levels.get("ok") else [],
+        "sens": sens, "rdcf": rdcf, "nets": nets, "amount": p.amount_eur, "fee": p.fee, "warnings": list(op.warnings),
+        "assumptions": (f"Coût du capital {fnum(val['r'] * 100, 1)} %" if val.get("ok") and val.get("r") else "Valorisation par méthode bancaire" if c.is_financial else "Valorisation indisponible")
+                       + f" · croissance de référence {fnum(p.growth_ref * 100, 0)} %/an · marge de sécurité {fnum(p.margin_of_safety * 100, 0)} % · "
+                       f"base de cash : {({'avg3': 'moyenne 3 ans', 'last': 'dernière année', 'avg5': 'moyenne 5 ans'})[p.fcf_base]} · "
+                       f"données Yahoo Finance du {pd.Timestamp(c.asof).strftime('%d/%m/%Y')}"
+                       + (f" · taux de change {eur['source']}" if eur else "") + ". Les chiffres sont des estimations ; revérifie-les avant toute décision.",
+        "eur_note": (f"Taux de change {eur['source']} : 1 € = {fnum(eur['rate'], 4)} {c.currency}." if eur else ""),
+    }
+
+
+def render_pdf_button(c: Company, p: Params, op: Opinion, criteria: list[Criterion], val: dict, levels: dict, best: dict | None,
+                      rdcf: dict | None, sens: dict | None, nets: list, eur: dict | None):
+    """Bouton en bas de page : la fiche n'est créée que sur demande."""
+    import streamlit as st
+
+    st.markdown("---")
+    st.markdown("### 📄 Fiche de suivi")
+    st.caption("Une fiche PDF de deux pages (synthèse, valorisation, niveaux, plus-value nette et journal de suivi à compléter). Facultative : elle n'est créée que si tu la demandes.")
+    sig = repr((c.symbol, round(float(c.price or 0), 4), p.years, p.margin_of_safety, p.growth_ref, p.fcf_base, p.discount_rate, p.amount_eur, p.fee,
+                p.tax_cto, p.tax_pea, p.tax_pea_young, c.force_financial))
+    if st.button("📄 Préparer la fiche de suivi (PDF)", key="make_pdf"):
+        try:
+            with st.spinner("Création de la fiche…"):
+                data = build_pdf(build_report(c, p, op, criteria, val, levels, best, rdcf, sens, nets, eur))
+            st.session_state["pdf"] = {"sig": sig, "data": data, "name": f"fiche_suivi_{re.sub(r'[^A-Za-z0-9]+', '_', c.symbol)}_{pd.Timestamp.now():%Y%m%d}.pdf"}
+        except Exception as e:  # noqa: BLE001
+            st.session_state.pop("pdf", None)
+            st.error(f"Impossible de créer la fiche ({type(e).__name__}). Réessaie ou signale-le avec le nom de la société.")
+    pdf = st.session_state.get("pdf")
+    if pdf and pdf["sig"] == sig:
+        st.download_button("⬇️ Télécharger la fiche de suivi", data=pdf["data"], file_name=pdf["name"], mime="application/pdf", key="dl_pdf")
+
+
 def render_beginner_guide():
     import streamlit as st
 
@@ -2052,7 +2660,7 @@ def render_synthesis(criteria: list[Criterion]):
 LEVEL_BANNER = {"good": "success", "ok": "warning", "bad": "error", "na": "info"}
 
 
-def render_best_sale(best: dict | None, c: Company):
+def render_best_sale(best: dict | None, c: Company, nets: list | None = None):
     """Encadré « meilleur prix de vente estimé » sous les indicateurs du haut de page."""
     import streamlit as st
 
@@ -2077,12 +2685,19 @@ def render_best_sale(best: dict | None, c: Company):
         steps.append(f"scénario ambitieux {fmoney(best['ambitious'], cur, 0)} ({sign(best['ambitious_pct'])})")
     lines.append("Paliers de vente possibles : " + " → ".join(steps) + ".")
     lines.append(best["why"])
+    cur_rows = {r["regime"]: r for r in (nets or []) if r["scenario"] == "Achat au cours actuel"}
+    cto, pea = cur_rows.get("Compte-titres (flat tax)"), cur_rows.get("PEA de 5 ans ou plus")
+    if cto and pea:
+        lines.append(f"💶 **Après frais et impôt** (achat au cours actuel, {fnum(cto['amount'], 0)} € investis) : "
+                     f"**{'+' if cto['net_pct'] >= 0 else ''}{fnum(cto['net_pct'], 1)} %** en compte-titres "
+                     f"({'+' if cto['net'] >= 0 else ''}{fnum(cto['net'], 0)} €) · **{'+' if pea['net_pct'] >= 0 else ''}{fnum(pea['net_pct'], 1)} %** en PEA de 5 ans ou plus "
+                     f"({'+' if pea['net'] >= 0 else ''}{fnum(pea['net'], 0)} €).")
     lines.append("_Estimation issue de l'analyse (valeur estimée, résistances, supports), pas une prévision ni un conseil de vente ; "
                  "détails dans la section « Prix de vente & résistances »._")
     (st.success if best["mode"] == "concordance" else st.info)("\n\n".join(lines))
 
 
-def render_opinion(c: Company, op: Opinion, best: dict | None = None):
+def render_opinion(c: Company, op: Opinion, best: dict | None = None, nets: list | None = None):
     import streamlit as st
 
     getattr(st, LEVEL_BANNER[op.level])(f"**{op.title}** — {op.text}", icon={"good": "✅", "ok": "🟠", "bad": "❌", "na": "ℹ️"}[op.level])
@@ -2107,7 +2722,7 @@ def render_opinion(c: Company, op: Opinion, best: dict | None = None):
     if op.buy_price_eur is not None:
         st.caption(f"Soit {fmoney(op.buy_price, c.currency)} dans la devise de cotation · taux {op.rate_source} : "
                    f"1 € = {fnum(op.eur_rate, 4)} {c.currency}")
-    render_best_sale(best, c)
+    render_best_sale(best, c, nets)
     for w in op.warnings:
         st.warning(w, icon="⚠️")
 
@@ -2143,6 +2758,12 @@ def main():
         rate = None if auto_rate else st.slider("Coût du capital", 5.0, 15.0, 9.6, 0.1, format="%.1f %%") / 100
         force_fin = st.checkbox("Traiter comme banque / assurance", value=False,
                                 help="À cocher si le secteur n'a pas pu être détecté (message d'avertissement) et que la société est une banque ou un assureur.")
+        with st.expander("💶 Fiscalité et frais"):
+            amount = st.number_input("Montant investi (€)", 100.0, 1_000_000.0, 1000.0, 100.0, help="Sert au calcul de la plus-value nette.")
+            fee = st.number_input("Frais de courtage par ordre (%)", 0.0, 5.0, 0.10, 0.05, format="%.2f") / 100
+            tax_cto = st.number_input("Compte-titres : taux sur les gains (%)", 0.0, 60.0, 31.4, 0.1, help="Flat tax 2026 : 12,8 % + 18,6 %. À vérifier.") / 100
+            tax_pea = st.number_input("PEA de 5 ans ou plus (%)", 0.0, 60.0, 17.2, 0.1, help="Prélèvements sociaux seuls. À vérifier.") / 100
+            tax_pea_young = st.number_input("PEA de moins de 5 ans (%)", 0.0, 60.0, 30.0, 0.1, help="12,8 % + 17,2 %. À vérifier.") / 100
         peers_txt = st.text_input("Concurrents (optionnel)", placeholder="SHEL.L, XOM, BP.L",
                                   help="Tickers séparés par des virgules. Vide = détection automatique.")
 
@@ -2188,7 +2809,8 @@ def main():
         st.session_state["ecb"] = fetch_ecb_rates()      # taux officiels BCE, rechargés à chaque lancement d'analyse
     p = Params(years=years, margin_of_safety=mos, discount_rate=rate, growth_ref=growth,
                fcf_base={"Moyenne 3 ans": "avg3", "Dernière année": "last", "Moyenne 5 ans": "avg5"}[base_label],
-               peers_manual=[s for s in re.split(r"[,\s;]+", peers_txt) if s])
+               peers_manual=[s for s in re.split(r"[,\s;]+", peers_txt) if s],
+               amount_eur=float(amount), fee=float(fee), tax_cto=float(tax_cto), tax_pea=float(tax_pea), tax_pea_young=float(tax_pea_young))
     try:
         with st.spinner("Récupération des données…"):
             c = load_company(query, years)
@@ -2219,7 +2841,13 @@ def main():
     except Exception as e:  # noqa: BLE001 — ces compléments ne doivent jamais empêcher l'analyse principale
         levels = {"ok": False, "reason": f"Niveaux indisponibles ({type(e).__name__})."}
         best = {"ok": False, "reason": levels["reason"]}
-    render_opinion(c, op, best)
+    try:
+        rdcf, sens = reverse_dcf(c, p, val), sensitivity_grid(c, p, val)
+        nets = net_scenarios(best, op.buy_price, c.price, p)
+    except Exception as e:  # noqa: BLE001 — compléments facultatifs
+        rdcf = sens = {"ok": False, "reason": f"Calcul indisponible ({type(e).__name__})."}
+        nets = []
+    render_opinion(c, op, best, nets)
 
     st.markdown("### Synthèse")
     render_synthesis(criteria)
@@ -2234,6 +2862,8 @@ def main():
         if cr.key == "concurrents" and cr.data.get("origin"):
             st.caption(f"Concurrents ({cr.data['origin']}) : " + ", ".join(f"{x.name} ({'~' if x.approx else ''}{fnum(x.pe)})" for x in cr.data["peers"]))
     render_levels(levels, c, p, beginner)
+    render_valuation_extras(rdcf, sens, nets, c, p, best, beginner)
+    render_pdf_button(c, p, op, criteria, val, levels, best, rdcf, sens, nets, eur)
     render_glossary()
     st.caption("Méthode inspirée d'une vidéo pédagogique ; seuils et formules visibles dans le code. "
                "Ce n'est pas un conseil en investissement : fais tes propres recherches.")
