@@ -2536,15 +2536,44 @@ def build_pdf(rep: dict) -> bytes:
     else:
         story += [Paragraph(T("Pas de prix de vente estimé : plus-value nette indisponible."), s_body)]
 
-    # ---- journal de suivi
+    # ---- journal de suivi (rempli depuis les cases de l'application, sinon lignes à compléter à la main)
     story += heading("Ma position")
+    pos, sm = rep.get("position") or {}, rep.get("position_summary") or {}
     hint = lambda v: Paragraph(T(v), s_small)
-    fields = [("Date d'achat", ""), ("Prix payé / quantité", f"visé : {M(buy) if buy else 'n/d'}"), ("Objectif de vente", f"estimé : {M(best['price']) if best.get('ok') else 'n/d'}"),
-              ("Alerte si le cours passe sous", f"support : {M(rep['supports'][0]['price']) if rep.get('supports') else 'n/d'}"), ("Revue prévue le", "")]
-    jt = Table([[Paragraph(T(a), s_cellb), "", hint(b)] for a, b in fields] + [[Paragraph("Notes", s_cellb), "", ""]] + [["", "", ""]] * 2,
-               colWidths=[60 * mm, W - 60 * mm - 44 * mm, 44 * mm], rowHeights=[6.4 * mm] * len(fields) + [6.4 * mm] * 3)
-    jt.setStyle(TableStyle([("LINEBELOW", (1, 0), (1, -1), 0.5, col(PDF_GREY)), ("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
+    val_p = lambda v: Paragraph(T(v), st("pv", 9.2, 11, FB, PDF_ACCENT)) if v else ""
+    fmt_date = lambda d: pd.Timestamp(d).strftime("%d/%m/%Y") if d else ""
+    paid_txt = " × ".join(x for x in (M(pos["paid"]) if pos.get("paid") else "", f"{fnum(pos['qty'], 4).rstrip('0').rstrip(',')} actions" if pos.get("qty") else "") if x)
+    fields = [("Date d'achat", fmt_date(pos.get("buy_date")), ""),
+              ("Prix payé / quantité", paid_txt, f"visé : {M(buy) if buy else 'n/d'}"),
+              ("Objectif de vente", M(pos["target"]) if pos.get("target") else "", f"estimé : {M(best['price']) if best.get('ok') else 'n/d'}"),
+              ("Alerte si le cours passe sous", M(pos["stop"]) if pos.get("stop") else "", f"support : {M(rep['supports'][0]['price']) if rep.get('supports') else 'n/d'}"),
+              ("Revue prévue le", fmt_date(pos.get("review")), "")]
+    notes = pos.get("notes") or ""
+    rows_j = [[Paragraph(T(a_), s_cellb), val_p(v_), hint(h_)] for a_, v_, h_ in fields]
+    heights = [6.4 * mm] * len(fields)
+    if notes:
+        rows_j += [[Paragraph("Notes", s_cellb), Paragraph(T(_clip(notes, 400)).replace("\n", "<br/>"), st("pn", 8.6, 11.2, F, PDF_ACCENT)), ""]]
+        heights += [19 * mm]
+    else:
+        rows_j += [[Paragraph("Notes", s_cellb), "", ""]] + [["", "", ""]] * 2
+        heights += [6.4 * mm] * 3
+    jt = Table(rows_j, colWidths=[60 * mm, W - 60 * mm - 44 * mm, 44 * mm], rowHeights=heights)
+    jt.setStyle(TableStyle([("LINEBELOW", (1, 0), (1, -1), 0.5, col(PDF_GREY)), ("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                            ("VALIGN", (0, len(fields)), (-1, len(fields)), "TOP")]))
     story += [jt]
+    if sm:
+        bits = []
+        if "invested" in sm:
+            bits.append(f"investi {M(sm['invested'], 0)} · valeur actuelle {M(sm['value'], 0)}")
+        if "latent_pct" in sm:
+            bits.append(f"plus/moins-value latente {sign(sm['latent_pct'])}" + (f" ({'+' if sm['latent'] >= 0 else ''}{M(sm['latent'], 0)})" if "latent" in sm else ""))
+        if "to_target_pct" in sm:
+            bits.append(f"objectif à {sign(sm['to_target_pct'])} du cours")
+        if "to_stop_pct" in sm:
+            bits.append(f"alerte à {sign(sm['to_stop_pct'])} du cours")
+        if "days" in sm:
+            bits.append(f"détenue depuis {sm['days']} jours")
+        story += [Spacer(1, 1.6 * mm), Paragraph(T("Au cours du jour : " + " · ".join(bits) + "."), s_small)]
     story += heading("Hypothèses de cette analyse")
     story += [Paragraph(T(rep["assumptions"]), s_small)]
     if rep.get("warnings"):
@@ -2567,8 +2596,65 @@ def build_pdf(rep: dict) -> bytes:
     return buf.getvalue()
 
 
+def position_summary(pos: dict | None, price: float | None) -> dict:
+    """Chiffres déduits de la position saisie (tout est facultatif)."""
+    out: dict = {}
+    if not pos or not price:
+        return out
+    paid, qty, target, stop = pos.get("paid"), pos.get("qty"), pos.get("target"), pos.get("stop")
+    if paid and paid > 0:
+        out["latent_pct"] = (price / paid - 1) * 100
+    if paid and qty and paid > 0 and qty > 0:
+        out["invested"], out["value"] = paid * qty, price * qty
+        out["latent"] = out["value"] - out["invested"]
+    if target and target > 0:
+        out["to_target_pct"] = (target / price - 1) * 100
+    if stop and stop > 0:
+        out["to_stop_pct"] = (stop / price - 1) * 100
+    if pos.get("buy_date"):
+        out["days"] = max((pd.Timestamp.now().normalize() - pd.Timestamp(pos["buy_date"])).days, 0)
+    return out
+
+
+def render_position_form(c: Company, best: dict | None, levels: dict, eur: dict | None) -> dict:
+    """Cases facultatives qui remplissent la page 2 de la fiche (« Ma position »). Rien n'est enregistré après la fermeture de la page."""
+    import streamlit as st
+
+    cur = c.currency
+    hint_target = fmoney(best["price"], cur) if best and best.get("ok") else None
+    hint_stop = fmoney(levels["supports"][0]["price"], cur) if levels.get("ok") and levels.get("supports") else None
+    with st.expander("✍️ Compléter ma position (facultatif, pour la page 2 de la fiche)", expanded=True):
+        st.caption("Renseigne ce que tu veux : les cases vides restent des lignes à remplir à la main sur la fiche. "
+                   "Ces informations ne sont pas enregistrées : elles ne servent qu'à créer le PDF pendant que cette page est ouverte.")
+        c1, c2 = st.columns(2)
+        buy_date = c1.date_input("Date d'achat", value=None, format="DD/MM/YYYY", key="pos_date", max_value=pd.Timestamp.now().date())
+        review = c2.date_input("Revue prévue le", value=None, format="DD/MM/YYYY", key="pos_review")
+        paid = c1.number_input(f"Prix payé par action ({CUR_SYMBOL.get(cur, cur)})", min_value=0.0, value=None, step=0.01, format="%.2f",
+                               key="pos_paid", placeholder="ex. 58,40")
+        qty = c2.number_input("Quantité d'actions", min_value=0.0, value=None, step=1.0, format="%g", key="pos_qty", placeholder="ex. 20")
+        target = c1.number_input(f"Objectif de vente ({CUR_SYMBOL.get(cur, cur)})", min_value=0.0, value=None, step=0.01, format="%.2f", key="pos_target",
+                                 placeholder=(f"estimé : {hint_target}" if hint_target else "optionnel"))
+        stop = c2.number_input(f"Alerte si le cours passe sous ({CUR_SYMBOL.get(cur, cur)})", min_value=0.0, value=None, step=0.01, format="%.2f", key="pos_stop",
+                               placeholder=(f"support : {hint_stop}" if hint_stop else "optionnel"))
+        notes = st.text_area("Notes", key="pos_notes", max_chars=400, placeholder="Pourquoi j'achète, ce qui me ferait vendre…", height=90)
+        pos = {"buy_date": buy_date, "review": review, "paid": paid, "qty": qty, "target": target, "stop": stop, "notes": (notes or "").strip()}
+        sm = position_summary(pos, c.price)
+        if sm:
+            cols = st.columns(3)
+            if "latent_pct" in sm:
+                cols[0].metric("Plus/moins-value latente", f"{'+' if sm['latent_pct'] >= 0 else ''}{fnum(sm['latent_pct'], 1)} %",
+                               delta=(f"{'+' if sm['latent'] >= 0 else ''}{fmoney(sm['latent'], cur, 0)}" if "latent" in sm else None))
+            if "to_target_pct" in sm:
+                cols[1].metric("Distance à l'objectif", f"{'+' if sm['to_target_pct'] >= 0 else ''}{fnum(sm['to_target_pct'], 1)} %")
+            if "to_stop_pct" in sm:
+                cols[2].metric("Distance à l'alerte", f"{fnum(sm['to_stop_pct'], 1)} %")
+        if paid and target and target < paid:
+            st.warning("Ton objectif de vente est inférieur à ton prix d'achat.")
+    return pos
+
+
 def build_report(c: Company, p: Params, op: Opinion, criteria: list[Criterion], val: dict, levels: dict, best: dict | None,
-                 rdcf: dict | None, sens: dict | None, nets: list, eur: dict | None) -> dict:
+                 rdcf: dict | None, sens: dict | None, nets: list, eur: dict | None, position: dict | None = None) -> dict:
     """Rassemble ce que la fiche PDF affiche (mêmes chiffres que l'écran)."""
     chart_levels = [(z["price"], f"R {fnum(z['price'], 0 if z['price'] >= 100 else 1)}") for z in (levels.get("resistances") or [])[:3]] + \
                    [(z["price"], f"S {fnum(z['price'], 0 if z['price'] >= 100 else 1)}") for z in (levels.get("supports") or [])[:3]] if levels.get("ok") else []
@@ -2586,24 +2672,24 @@ def build_report(c: Company, p: Params, op: Opinion, criteria: list[Criterion], 
                        f"base de cash : {({'avg3': 'moyenne 3 ans', 'last': 'dernière année', 'avg5': 'moyenne 5 ans'})[p.fcf_base]} · "
                        f"données Yahoo Finance du {pd.Timestamp(c.asof).strftime('%d/%m/%Y')}"
                        + (f" · taux de change {eur['source']}" if eur else "") + ". Les chiffres sont des estimations ; revérifie-les avant toute décision.",
+        "position": position or {}, "position_summary": position_summary(position, c.price),
         "eur_note": (f"Taux de change {eur['source']} : 1 € = {fnum(eur['rate'], 4)} {c.currency}." if eur else ""),
     }
 
 
 def render_pdf_button(c: Company, p: Params, op: Opinion, criteria: list[Criterion], val: dict, levels: dict, best: dict | None,
-                      rdcf: dict | None, sens: dict | None, nets: list, eur: dict | None):
+                      rdcf: dict | None, sens: dict | None, nets: list, eur: dict | None, position: dict | None = None):
     """Bouton en bas de page : la fiche n'est créée que sur demande."""
     import streamlit as st
 
-    st.markdown("---")
-    st.markdown("### 📄 Fiche de suivi")
     st.caption("Une fiche PDF de deux pages (synthèse, valorisation, niveaux, plus-value nette et journal de suivi à compléter). Facultative : elle n'est créée que si tu la demandes.")
+    st.caption("Si tu modifies une case ci-dessus après avoir préparé la fiche, clique de nouveau sur « Préparer » pour la mettre à jour.")
     sig = repr((c.symbol, round(float(c.price or 0), 4), p.years, p.margin_of_safety, p.growth_ref, p.fcf_base, p.discount_rate, p.amount_eur, p.fee,
-                p.tax_cto, p.tax_pea, p.tax_pea_young, c.force_financial))
+                p.tax_cto, p.tax_pea, p.tax_pea_young, c.force_financial, sorted((position or {}).items(), key=lambda kv: kv[0])))
     if st.button("📄 Préparer la fiche de suivi (PDF)", key="make_pdf"):
         try:
             with st.spinner("Création de la fiche…"):
-                data = build_pdf(build_report(c, p, op, criteria, val, levels, best, rdcf, sens, nets, eur))
+                data = build_pdf(build_report(c, p, op, criteria, val, levels, best, rdcf, sens, nets, eur, position))
             st.session_state["pdf"] = {"sig": sig, "data": data, "name": f"fiche_suivi_{re.sub(r'[^A-Za-z0-9]+', '_', c.symbol)}_{pd.Timestamp.now():%Y%m%d}.pdf"}
         except Exception as e:  # noqa: BLE001
             st.session_state.pop("pdf", None)
@@ -2863,7 +2949,10 @@ def main():
             st.caption(f"Concurrents ({cr.data['origin']}) : " + ", ".join(f"{x.name} ({'~' if x.approx else ''}{fnum(x.pe)})" for x in cr.data["peers"]))
     render_levels(levels, c, p, beginner)
     render_valuation_extras(rdcf, sens, nets, c, p, best, beginner)
-    render_pdf_button(c, p, op, criteria, val, levels, best, rdcf, sens, nets, eur)
+    st.markdown("---")
+    st.markdown("### 📄 Fiche de suivi")
+    position = render_position_form(c, best, levels, eur)
+    render_pdf_button(c, p, op, criteria, val, levels, best, rdcf, sens, nets, eur, position)
     render_glossary()
     st.caption("Méthode inspirée d'une vidéo pédagogique ; seuils et formules visibles dans le code. "
                "Ce n'est pas un conseil en investissement : fais tes propres recherches.")
